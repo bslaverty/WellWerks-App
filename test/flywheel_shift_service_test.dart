@@ -1,0 +1,138 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:wellwerks/models/job_setup.dart';
+import 'package:wellwerks/services/flywheel_shift_service.dart';
+import 'package:wellwerks/utils/flywheel_shift_calculations.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final job = JobSetup(
+      id: 'job',
+      company: 'Company',
+      padName: 'Pad',
+      wellEntries: const [
+        JobSetupWell(id: 'one', name: 'Alpha'),
+        JobSetupWell(id: 'two', name: 'Beta'),
+      ]);
+  final schedule = FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4), 5, 10);
+
+  test(
+      'active job well IDs keep settings and manual inputs independent and persistent',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final draft = FlywheelShiftDraft(referenceTime: DateTime(2026, 12, 14, 4));
+    draft.forWell('one').manual['Choke'] = '32';
+    draft.forWell('one').injectionSource = 'Today Total';
+    draft.forWell('two').manual['Choke'] = '16';
+    draft.forWell('two').buybackSource = 'Separate Buyback Meter';
+    final storage = FlywheelShiftStorage();
+    await storage.save(job.id, draft);
+    final loaded = await storage.load(job.id);
+    expect(job.resolvedWellEntries.map((e) => e.id), ['one', 'two']);
+    expect(loaded.forWell('one').manual['Choke'], '32');
+    expect(loaded.forWell('two').manual['Choke'], '16');
+    expect(loaded.forWell('one').injectionSource, 'Today Total');
+    expect(loaded.forWell('two').injectionSource, 'Cumulative Total');
+    expect(loaded.forWell('two').buybackSource, 'Separate Buyback Meter');
+    expect(loaded.referenceTime, draft.referenceTime);
+  });
+
+  test(
+      'fluid and gas rates use actual elapsed time and selected buyback source',
+      () {
+    final well = FlywheelWellDraft();
+    well.previous.addAll({
+      'Oil meter': '100',
+      'Water meter': '10',
+      'Sales gas meter': '-100',
+      'Injection cumulative': '500',
+      'Buyback cumulative': '30'
+    });
+    well.current.addAll({
+      'Oil meter': '102',
+      'Water meter': '223',
+      'Sales gas meter': '-50',
+      'Injection cumulative': '510',
+      'Buyback cumulative': '35'
+    });
+    expect(well.rate('Oil meter', schedule).value, 2);
+    expect(well.rate('Water meter', schedule).value, 213);
+    expect(well.rate('Sales gas meter', schedule, gas: true).value, 1200);
+    expect(well.buybackRate(schedule).value, 240);
+    well.buybackSource = 'Separate Buyback Meter';
+    expect(well.buybackRate(schedule).value, 120);
+    well.currentTime = schedule.current.add(const Duration(hours: 1));
+    expect(well.rate('Oil meter', schedule).value, 1);
+    well.current['Oil meter'] = '99';
+    expect(well.rate('Oil meter', schedule).value, -.5);
+    expect(well.rate('Oil meter', schedule).warning, isNotNull);
+  });
+
+  test('manual fallback and exact report field order', () async {
+    expect(const UnavailableFlywheelPhotoExtractor().available, isFalse);
+    await expectLater(const UnavailableFlywheelPhotoExtractor().extract([]),
+        throwsStateError);
+    final draft = FlywheelShiftDraft();
+    final well = draft.forWell('one');
+    well.manual['Choke'] = '32';
+    well.current['Static pressure (flowline)'] = '120';
+    well.injectionSource = 'Today Total';
+    well.buybackSource = 'Separate Buyback Meter';
+    well.buybackAccumSource = 'Today Total';
+    well.current['Injection today'] = '7';
+    well.current['Buyback today'] = '3';
+    draft.forWell('two').included = false;
+    final text = buildFlywheelShiftText(job, draft, schedule);
+    expect(
+        text,
+        [
+          '12/14/2026 | 5:00 AM Flowback Update',
+          '',
+          '━━━━ Alpha ━━━━',
+          '',
+          'Choke - 32',
+          'Wellhead Temp (°F) -',
+          'Separator Fluid Temp (°F) -',
+          'Oil Shrink (%) -',
+          'Gas Specific Gravity (API) -',
+          'Water Chloride (ppm) -',
+          'ST Oil Gravity -',
+          'H2S (ppm) -',
+          'CO2 (%) -',
+          'Sand Produced -',
+          'Casing (psig) -',
+          'Tubing (psig) -',
+          'Static (psig) - 120',
+          'Oil (BOPH) -',
+          'Water (BWPH) -',
+          'Gas (MCF/hr) -',
+          'Gas Meter Run Temp (°F) -',
+          'Gas Buyback (MCF/hr) -',
+          'Gas Injection (MCF/hr) -',
+          'Entry User -',
+          'Comments -',
+          'Final Report -',
+          '',
+          'METER ACCUMS',
+          'Water Meter -',
+          'Oil Meter -',
+          'Sales Gas Meter -',
+          'INJ Today - 7',
+          'Buyback Today - 3',
+        ].join('\n'));
+    expect(well.rate('Oil meter', schedule).warning, 'Missing meter reading');
+  });
+
+  test('combined report uses stable well settings and cumulative labels', () {
+    final draft = FlywheelShiftDraft();
+    draft.forWell('one').current['Injection cumulative'] = '-12';
+    draft.forWell('two').injectionSource = 'Today Total';
+    draft.forWell('two').current['Injection today'] = '8';
+    final text = buildFlywheelShiftText(job, draft, schedule);
+    expect(text, contains('━━━━ Alpha ━━━━'));
+    expect(text, contains('INJ Total - -12'));
+    expect(text, contains('━━━━ Beta ━━━━'));
+    expect(text, contains('INJ Today - 8'));
+    expect(text, isNot(contains('Page 1')));
+  });
+}

@@ -7,6 +7,7 @@ import '../services/job_storage_service.dart';
 import '../services/production_shift_service.dart';
 import '../widgets/app_header.dart';
 import 'job_management_screen.dart';
+import 'flywheel_shift_change_screen.dart';
 import 'pressure_entry_screen.dart';
 import 'production_inventory_screen.dart';
 import 'production_history_screen.dart';
@@ -466,6 +467,21 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
     );
   }
 
+  Widget _flywheelCard() => Padding(
+        padding: const EdgeInsets.only(bottom: 14),
+        child: _dashboardCard(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            child: _sectionItem(
+              icon: Icons.swap_horiz,
+              title: 'Flywheel Shift Change',
+              subtitle: 'Well readings and shift change text',
+              onTap: () => _open(context, const FlywheelShiftChangeScreen()),
+            ),
+          ),
+        ),
+      );
+
   Widget _bottomTabBar() {
     final scheme = Theme.of(context).colorScheme;
 
@@ -571,6 +587,7 @@ class _ProductionDashboardScreenState extends State<ProductionDashboardScreen> {
               children: [
                 _activeJobBanner(),
                 _quickActionsCard(),
+                _flywheelCard(),
                 _productionSectionsCard(),
                 const SizedBox(height: 84),
               ],

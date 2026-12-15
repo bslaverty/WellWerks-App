@@ -1,0 +1,400 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:intl/intl.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/job_setup.dart';
+import '../utils/flywheel_shift_calculations.dart';
+import 'flywheel_ocr_parser.dart';
+
+const flywheelManualFields = <String>[
+  'Choke',
+  'Wellhead Temp (°F)',
+  'Separator Fluid Temp (°F)',
+  'Oil Shrink (%)',
+  'Gas Specific Gravity (API)',
+  'Water Chloride (ppm)',
+  'ST Oil Gravity',
+  'H2S (ppm)',
+  'CO2 (%)',
+  'Sand Produced',
+  'Gas Meter Run Temp (°F)',
+  'Entry User',
+  'Comments',
+  'Final Report',
+];
+
+const flywheelReadingFields = <String>[
+  'Tubing pressure',
+  'Casing pressure',
+  'Static pressure (flowline)',
+  'Oil meter',
+  'Water meter',
+  'Sales gas meter',
+  'Injection cumulative',
+  'Injection today',
+  'Injection yesterday',
+  'Buyback cumulative',
+  'Buyback today',
+  'Buyback yesterday',
+];
+
+class FlywheelWellDraft {
+  FlywheelWellDraft({
+    this.included = true,
+    this.injectionSource = 'Cumulative Total',
+    this.buybackSource = 'Same as Injection Gas',
+    this.buybackAccumSource = 'Cumulative Total',
+    this.sandUnit = 'Cups',
+    Map<String, String>? manual,
+    Map<String, String>? previous,
+    Map<String, String>? current,
+    List<String>? previousPhotos,
+    List<String>? currentPhotos,
+    List<String>? previousExtracted,
+    List<String>? currentExtracted,
+    Map<String, String>? previousWarnings,
+    Map<String, String>? currentWarnings,
+    this.previousTime,
+    this.currentTime,
+  })  : manual = manual ?? {},
+        previous = previous ?? {},
+        current = current ?? {},
+        previousPhotos = previousPhotos ?? [],
+        currentPhotos = currentPhotos ?? [],
+        previousExtracted = previousExtracted ?? [],
+        currentExtracted = currentExtracted ?? [],
+        previousWarnings = previousWarnings ?? {},
+        currentWarnings = currentWarnings ?? {};
+
+  bool included;
+  String injectionSource;
+  String buybackSource;
+  String buybackAccumSource;
+  String sandUnit;
+  final Map<String, String> manual;
+  final Map<String, String> previous;
+  final Map<String, String> current;
+  final List<String> previousPhotos;
+  final List<String> currentPhotos;
+  final List<String> previousExtracted;
+  final List<String> currentExtracted;
+  final Map<String, String> previousWarnings;
+  final Map<String, String> currentWarnings;
+  DateTime? previousTime;
+  DateTime? currentTime;
+
+  void applyOcr(FlywheelOcrResult result, {required bool isCurrent}) {
+    final values = isCurrent ? current : previous;
+    final extracted = isCurrent ? currentExtracted : previousExtracted;
+    final warnings = isCurrent ? currentWarnings : previousWarnings;
+    for (final field in extracted) {
+      values.remove(field);
+    }
+    extracted.clear();
+    warnings
+      ..clear()
+      ..addAll(result.warnings);
+    for (final entry in result.readings.entries) {
+      if ((values[entry.key] ?? '').trim().isEmpty) {
+        values[entry.key] = entry.value;
+        extracted.add(entry.key);
+      }
+    }
+  }
+
+  factory FlywheelWellDraft.fromJson(Map<String, dynamic> json) {
+    Map<String, String> strings(dynamic value) => value is Map
+        ? value.map((key, value) => MapEntry(key.toString(), value.toString()))
+        : {};
+    List<String> paths(dynamic value) =>
+        value is List ? value.map((e) => e.toString()).toList() : [];
+    return FlywheelWellDraft(
+      included: json['included'] != false,
+      injectionSource: json['injectionSource'] as String? ?? 'Cumulative Total',
+      buybackSource:
+          json['buybackSource'] as String? ?? 'Same as Injection Gas',
+      buybackAccumSource:
+          json['buybackAccumSource'] as String? ?? 'Cumulative Total',
+      sandUnit: json['sandUnit'] as String? ?? 'Cups',
+      manual: strings(json['manual']),
+      previous: strings(json['previous']),
+      current: strings(json['current']),
+      previousPhotos: paths(json['previousPhotos']),
+      currentPhotos: paths(json['currentPhotos']),
+      previousExtracted: paths(json['previousExtracted']),
+      currentExtracted: paths(json['currentExtracted']),
+      previousWarnings: strings(json['previousWarnings']),
+      currentWarnings: strings(json['currentWarnings']),
+      previousTime: DateTime.tryParse(json['previousTime'] as String? ?? ''),
+      currentTime: DateTime.tryParse(json['currentTime'] as String? ?? ''),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'included': included,
+        'injectionSource': injectionSource,
+        'buybackSource': buybackSource,
+        'buybackAccumSource': buybackAccumSource,
+        'sandUnit': sandUnit,
+        'manual': manual,
+        'previous': previous,
+        'current': current,
+        'previousPhotos': previousPhotos,
+        'currentPhotos': currentPhotos,
+        'previousExtracted': previousExtracted,
+        'currentExtracted': currentExtracted,
+        'previousWarnings': previousWarnings,
+        'currentWarnings': currentWarnings,
+        'previousTime': previousTime?.toIso8601String(),
+        'currentTime': currentTime?.toIso8601String(),
+      };
+
+  FlywheelRate rate(String field, FlywheelSchedule schedule,
+          {bool gas = false, bool today = false, String? yesterday}) =>
+      calculateFlywheelRate(
+        previous: double.tryParse(previous[field] ?? ''),
+        current: double.tryParse(current[field] ?? ''),
+        previousTime: previousTime ?? schedule.previous,
+        currentTime: currentTime ?? schedule.current,
+        gas: gas,
+        todayTotal: today,
+        yesterdayTotal: double.tryParse(current[yesterday] ?? ''),
+      );
+
+  String get injectionField => injectionSource == 'Today Total'
+      ? 'Injection today'
+      : 'Injection cumulative';
+  String get buybackField => buybackAccumSource == 'Today Total'
+      ? 'Buyback today'
+      : 'Buyback cumulative';
+  FlywheelRate injectionRate(FlywheelSchedule schedule) =>
+      rate(injectionField, schedule,
+          gas: true,
+          today: injectionSource == 'Today Total',
+          yesterday: 'Injection yesterday');
+  FlywheelRate buybackRate(FlywheelSchedule schedule) {
+    if (buybackSource == 'No Buyback') return const FlywheelRate(null, null);
+    if (buybackSource == 'Same as Injection Gas') {
+      return injectionRate(schedule);
+    }
+    return rate(buybackField, schedule,
+        gas: true,
+        today: buybackAccumSource == 'Today Total',
+        yesterday: 'Buyback yesterday');
+  }
+}
+
+class FlywheelShiftDraft {
+  FlywheelShiftDraft(
+      {this.hour = 5,
+      this.minute = 0,
+      this.referenceTime,
+      Map<String, FlywheelWellDraft>? wells})
+      : wells = wells ?? {};
+  int hour;
+  int minute;
+  DateTime? referenceTime;
+  final Map<String, FlywheelWellDraft> wells;
+  FlywheelWellDraft forWell(String id) =>
+      wells.putIfAbsent(id, FlywheelWellDraft.new);
+  Map<String, dynamic> toJson() => {
+        'hour': hour,
+        'minute': minute,
+        'referenceTime': referenceTime?.toIso8601String(),
+        'wells': wells.map((key, value) => MapEntry(key, value.toJson()))
+      };
+  factory FlywheelShiftDraft.fromJson(Map<String, dynamic> json) =>
+      FlywheelShiftDraft(
+        hour: (json['hour'] as int? ?? 5).clamp(0, 23),
+        minute: (json['minute'] as int? ?? 0).clamp(0, 59),
+        referenceTime:
+            DateTime.tryParse(json['referenceTime'] as String? ?? ''),
+        wells: (json['wells'] as Map? ?? {}).map((key, value) => MapEntry(
+            key.toString(),
+            FlywheelWellDraft.fromJson(
+                Map<String, dynamic>.from(value as Map)))),
+      );
+}
+
+class _FlywheelSaveQueue {
+  Future<void> tail = Future<void>.value();
+}
+
+class FlywheelShiftStorage {
+  FlywheelShiftStorage({Future<Directory> Function()? documentsDirectory})
+      : _documentsDirectory =
+            documentsDirectory ?? getApplicationDocumentsDirectory;
+
+  static const _prefix = 'flywheel_shift_v1_';
+  static final Expando<_FlywheelSaveQueue> _saveQueues = Expando();
+  final Future<Directory> Function() _documentsDirectory;
+
+  static Set<String> _photoPaths(FlywheelShiftDraft draft) => {
+        for (final well in draft.wells.values) ...well.previousPhotos,
+        for (final well in draft.wells.values) ...well.currentPhotos,
+      };
+  Future<FlywheelShiftDraft> load(String jobId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('$_prefix$jobId');
+    if (raw == null) {
+      return FlywheelShiftDraft(
+          hour: prefs.getInt('${_prefix}hour') ?? 5,
+          minute: prefs.getInt('${_prefix}minute') ?? 0);
+    }
+    try {
+      return FlywheelShiftDraft.fromJson(
+          jsonDecode(raw) as Map<String, dynamic>);
+    } catch (_) {
+      return FlywheelShiftDraft();
+    }
+  }
+
+  Future<void> save(String jobId, FlywheelShiftDraft draft) async {
+    final encoded = jsonEncode(draft.toJson());
+    final prefs = await SharedPreferences.getInstance();
+    final queue = _saveQueues[prefs] ??= _FlywheelSaveQueue();
+    final operation = queue.tail.then((_) => _save(prefs, jobId, encoded));
+    queue.tail =
+        operation.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return operation;
+  }
+
+  Future<void> _save(
+      SharedPreferences prefs, String jobId, String encoded) async {
+    final key = '$_prefix$jobId';
+    final oldRaw = prefs.getString(key);
+    final next = FlywheelShiftDraft.fromJson(
+        jsonDecode(encoded) as Map<String, dynamic>);
+    Set<String> removed = {};
+    if (oldRaw != null) {
+      try {
+        removed = _photoPaths(FlywheelShiftDraft.fromJson(
+                jsonDecode(oldRaw) as Map<String, dynamic>))
+            .difference(_photoPaths(next));
+      } catch (_) {
+        removed = {};
+      }
+    }
+    if (!await prefs.setString(key, encoded)) {
+      throw StateError('Could not save Flywheel draft');
+    }
+    await prefs.setInt('${_prefix}hour', next.hour);
+    await prefs.setInt('${_prefix}minute', next.minute);
+    if (removed.isEmpty) return;
+    for (final existingKey in prefs.getKeys().where((item) =>
+        item.startsWith(_prefix) &&
+        item != '${_prefix}hour' &&
+        item != '${_prefix}minute')) {
+      final raw = prefs.getString(existingKey);
+      if (raw == null) return;
+      try {
+        removed.removeAll(_photoPaths(FlywheelShiftDraft.fromJson(
+            jsonDecode(raw) as Map<String, dynamic>)));
+      } catch (_) {
+        return;
+      }
+    }
+    if (removed.isEmpty) return;
+    try {
+      final documents = await _documentsDirectory();
+      final directory =
+          Directory('${documents.path}${Platform.pathSeparator}flywheel_photos')
+              .absolute;
+      if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        return;
+      }
+      final canonicalDirectory = await directory.resolveSymbolicLinks();
+      for (final path in removed) {
+        final file = File(path).absolute;
+        if (file.parent.path != directory.path ||
+            !RegExp(r'^\d+\.jpg$').hasMatch(file.uri.pathSegments.last)) {
+          continue;
+        }
+        if (await FileSystemEntity.type(file.path, followLinks: false) !=
+            FileSystemEntityType.file) {
+          continue;
+        }
+        if (await file.parent.resolveSymbolicLinks() != canonicalDirectory) {
+          continue;
+        }
+        try {
+          await file.delete();
+        } on FileSystemException {
+          continue;
+        }
+      }
+    } on FileSystemException {
+      return;
+    }
+  }
+}
+
+abstract class FlywheelPhotoExtractor {
+  bool get available;
+  Future<Map<String, String>> extract(List<List<int>> photos);
+}
+
+class UnavailableFlywheelPhotoExtractor implements FlywheelPhotoExtractor {
+  const UnavailableFlywheelPhotoExtractor();
+  @override
+  bool get available => false;
+  @override
+  Future<Map<String, String>> extract(List<List<int>> photos) =>
+      Future.error(StateError('Photo processing is not configured'));
+}
+
+String buildFlywheelShiftText(
+    JobSetup job, FlywheelShiftDraft draft, FlywheelSchedule schedule) {
+  final lines = <String>[
+    '${DateFormat('MM/dd/yyyy | h:mm a').format(schedule.report)} Flowback Update'
+  ];
+  String number(FlywheelRate rate) => rate.value == null
+      ? ''
+      : rate.value!.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  for (final well in job.resolvedWellEntries) {
+    final data = draft.forWell(well.id);
+    if (!data.included) continue;
+    final manual = data.manual;
+    String line(String label, String? value) =>
+        '$label - ${value?.trim() ?? ''}'.trimRight();
+    final sand = (manual['Sand Produced'] ?? '').trim();
+    lines.addAll(['', '━━━━ ${well.name} ━━━━', '']);
+    for (final field in flywheelManualFields.take(10)) {
+      lines.add(line(
+          field,
+          field == 'Sand Produced' && sand.isNotEmpty
+              ? '$sand ${data.sandUnit}'
+              : manual[field]));
+    }
+    lines.addAll([
+      line('Casing (psig)', data.current['Casing pressure']),
+      line('Tubing (psig)', data.current['Tubing pressure']),
+      line('Static (psig)', data.current['Static pressure (flowline)']),
+      line('Oil (BOPH)', number(data.rate('Oil meter', schedule))),
+      line('Water (BWPH)', number(data.rate('Water meter', schedule))),
+      line('Gas (MCF/hr)',
+          number(data.rate('Sales gas meter', schedule, gas: true))),
+      line('Gas Meter Run Temp (°F)', manual['Gas Meter Run Temp (°F)']),
+      line('Gas Buyback (MCF/hr)', number(data.buybackRate(schedule))),
+      line('Gas Injection (MCF/hr)', number(data.injectionRate(schedule))),
+      for (final field in flywheelManualFields.skip(11))
+        line(field, manual[field]),
+      '',
+      'METER ACCUMS',
+      line('Water Meter', data.current['Water meter']),
+      line('Oil Meter', data.current['Oil meter']),
+      line('Sales Gas Meter', data.current['Sales gas meter']),
+      line(data.injectionSource == 'Today Total' ? 'INJ Today' : 'INJ Total',
+          data.current[data.injectionField]),
+      if (data.buybackSource == 'Separate Buyback Meter')
+        line(
+            'Buyback ${data.buybackAccumSource == 'Today Total' ? 'Today' : 'Total'}',
+            data.current[data.buybackField]),
+    ]);
+  }
+  return lines.join('\n');
+}

@@ -56,9 +56,9 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>WellWerks can save exported JSA images to your Photos library when you choose Save Image to Photos.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>WellWerks uses your photo library only when you choose a QR image to import a WellWerks package.</string>
+	<string>WellWerks accesses your photo library when you select images for a WellWerks workflow, including QR imports and meter readings.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>WellWerks uses the camera to scan Job Setup QR codes for handoff between devices.</string>
+	<string>WellWerks uses the camera to scan QR codes and capture meter reading photos when you choose to do so.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>WellWerks uses your location to auto-fill job location and weather on JSA forms when you allow it.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
