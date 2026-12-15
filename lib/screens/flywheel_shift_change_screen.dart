@@ -17,9 +17,13 @@ import 'job_management_screen.dart';
 class FlywheelShiftChangeScreen extends StatefulWidget {
   const FlywheelShiftChangeScreen(
       {super.key,
+      this.pickPhoto,
+      this.documentsDirectory,
       this.extractor =
           const FlywheelOnDeviceExtractor(AppleVisionTextRecognizer())});
   final FlywheelOnDeviceExtractor extractor;
+  final Future<XFile?> Function(ImageSource source)? pickPhoto;
+  final Future<Directory> Function()? documentsDirectory;
   @override
   State<FlywheelShiftChangeScreen> createState() =>
       _FlywheelShiftChangeScreenState();
@@ -33,6 +37,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
   FlywheelShiftDraft draft = FlywheelShiftDraft();
   bool loading = true;
   bool processing = false;
+  bool picking = false;
+  String? processingStatus;
+  final List<String> processingMessages = [];
   int readingRevision = 0;
   Future<void> pendingSave = Future.value();
   FlywheelSchedule get schedule => FlywheelSchedule.upcoming(
@@ -125,89 +132,155 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     save();
   }
 
-  Future<void> addPhoto(FlywheelWellDraft well, bool current,
-      {int? replace}) async {
-    final source = await showModalBottomSheet<ImageSource>(
-        context: context,
-        builder: (context) => SafeArea(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-              ListTile(
-                  leading: const Icon(Icons.camera_alt),
-                  title: const Text('Camera'),
-                  onTap: () => Navigator.pop(context, ImageSource.camera)),
-              ListTile(
-                  leading: const Icon(Icons.photo_library),
-                  title: const Text('Photo library'),
-                  onTap: () => Navigator.pop(context, ImageSource.gallery)),
-            ])));
-    if (source == null) return;
+  Future<void> addPhoto(
+      FlywheelWellDraft well, bool current, ImageSource source,
+      {String? replace}) async {
+    if (picking || processing) return;
+    setState(() => picking = true);
     try {
-      final image = await picker.pickImage(source: source);
+      final image = await (widget.pickPhoto?.call(source) ??
+          picker.pickImage(source: source));
       if (image == null) return;
-      final directory = await getApplicationDocumentsDirectory();
+      final directory = await (widget.documentsDirectory?.call() ??
+          getApplicationDocumentsDirectory());
       final photos = Directory(
           '${directory.path}${Platform.pathSeparator}flywheel_photos');
       await photos.create(recursive: true);
       final path =
           '${photos.path}${Platform.pathSeparator}${DateTime.now().microsecondsSinceEpoch}.jpg';
       await File(path).writeAsBytes(await image.readAsBytes());
-      if (!mounted) return;
+      if (!mounted) {
+        await File(path).delete();
+        return;
+      }
+      final list = current ? well.currentPhotos : well.previousPhotos;
+      final index = replace == null ? -1 : list.indexOf(replace);
+      if (replace != null && index < 0) {
+        await File(path).delete();
+        return;
+      }
       setState(() {
-        final list = current ? well.currentPhotos : well.previousPhotos;
+        processingMessages.clear();
         if (replace == null) {
           list.add(path);
         } else {
-          list[replace] = path;
+          list[index] = path;
         }
       });
       save();
-    } catch (error) {
+    } on PlatformException catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not save photo: $error')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(
+                'Photo access failed (${error.code}). Check camera or photo library permissions in Settings.')));
       }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Could not save photo. Please try again.')));
+      }
+    } finally {
+      if (mounted) setState(() => picking = false);
+    }
+  }
+
+  Future<void> replacePhoto(
+      FlywheelWellDraft well, bool current, String path) async {
+    final source = await showModalBottomSheet<ImageSource>(
+        context: context,
+        builder: (context) => SafeArea(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+              ListTile(
+                  leading: const Icon(Icons.camera_alt),
+                  title: const Text('Take Photo'),
+                  onTap: () => Navigator.pop(context, ImageSource.camera)),
+              ListTile(
+                  leading: const Icon(Icons.photo_library),
+                  title: const Text('Photo Library'),
+                  onTap: () => Navigator.pop(context, ImageSource.gallery)),
+            ])));
+    if (source != null && mounted) {
+      await addPhoto(well, current, source, replace: path);
     }
   }
 
   Future<void> processPhotos() async {
-    if (!widget.extractor.available) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text(
-              'Photo processing is unavailable. Enter readings manually.')));
+    final included = job!.resolvedWellEntries
+        .where((entry) => draft.forWell(entry.id).included)
+        .toList();
+    if (included.isEmpty) {
+      setState(() {
+        processingMessages
+          ..clear()
+          ..add('Include at least one well before processing photos.');
+      });
       return;
     }
-    setState(() => processing = true);
+    final missing = <String>[];
+    for (final entry in included) {
+      final well = draft.forWell(entry.id);
+      if (well.previousPhotos.isEmpty) {
+        missing.add('${entry.name}: Previous Readings photos missing');
+      }
+      if (well.currentPhotos.isEmpty) {
+        missing.add('${entry.name}: Current Readings photos missing');
+      }
+    }
+    if (!widget.extractor.available) {
+      setState(() {
+        processingMessages
+          ..clear()
+          ..addAll(missing)
+          ..add('Photo processing is unavailable. Enter readings manually.');
+      });
+      return;
+    }
+    setState(() {
+      processing = true;
+      processingMessages
+        ..clear()
+        ..addAll(missing);
+    });
     try {
-      for (final entry in job!.resolvedWellEntries) {
+      for (final entry in included) {
         final well = draft.forWell(entry.id);
-        if (!well.included) continue;
         for (final current in [false, true]) {
           final paths = current ? well.currentPhotos : well.previousPhotos;
           if (paths.isEmpty) continue;
-          final images = <List<int>>[];
-          for (final path in paths) {
-            images.add(await File(path).readAsBytes());
+          final label =
+              '${entry.name}: ${current ? 'Current' : 'Previous'} Readings';
+          if (mounted) setState(() => processingStatus = 'Processing $label');
+          try {
+            final images = <List<int>>[];
+            for (final path in paths) {
+              images.add(await File(path).readAsBytes());
+            }
+            final result = await widget.extractor.extract(images);
+            well.applyOcr(result, isCurrent: current);
+            if (mounted && result.warnings.isNotEmpty) {
+              setState(() => processingMessages.add(
+                  '$label: ${result.warnings.length} reading(s) need review'));
+            }
+          } catch (_) {
+            if (mounted) {
+              setState(() => processingMessages.add(
+                  '$label: Photo processing failed. Enter readings manually.'));
+            }
           }
-          final result = await widget.extractor.extract(images);
-          well.applyOcr(result, isCurrent: current);
         }
       }
       save();
       if (mounted) {
+        setState(() => processingMessages
+            .add('Processing complete. Review all readings.'));
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
             content: Text('Review all extracted readings before copying.')));
-      }
-    } catch (error) {
-      save();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(
-                'Photo processing failed: $error. Enter readings manually.')));
       }
     } finally {
       if (mounted) {
         setState(() {
           processing = false;
+          processingStatus = null;
           readingRevision++;
         });
       }
@@ -246,40 +319,94 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         ),
       );
 
-  Widget photos(FlywheelWellDraft well, bool current) {
+  Widget photos(JobSetupWell entry, FlywheelWellDraft well, bool current) {
     final paths = current ? well.currentPhotos : well.previousPhotos;
+    final period = current ? 'current' : 'previous';
+    final time = current
+        ? well.currentTime ?? schedule.current
+        : well.previousTime ?? schedule.previous;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(current ? 'Current Readings photos' : 'Previous Readings photos',
+      const SizedBox(height: 12),
+      Text(current ? 'Current Readings' : 'Previous Readings',
           style: Theme.of(context).textTheme.titleMedium),
+      Text(
+          'Scheduled: ${DateFormat('MM/dd/yyyy h:mm a').format(current ? schedule.current : schedule.previous)}'),
+      if ((current ? well.currentTime : well.previousTime) != null)
+        Text('Actual: ${DateFormat('MM/dd/yyyy h:mm a').format(time)}'),
+      Text('${paths.length} ${paths.length == 1 ? 'photo' : 'photos'}'),
+      const SizedBox(height: 8),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        FilledButton.tonalIcon(
+            key: ValueKey('${entry.id}-$period-camera'),
+            style: FilledButton.styleFrom(minimumSize: const Size(150, 52)),
+            onPressed: picking || processing
+                ? null
+                : () => addPhoto(well, current, ImageSource.camera),
+            icon: const Icon(Icons.camera_alt),
+            label: const Text('Take Photo')),
+        FilledButton.tonalIcon(
+            key: ValueKey('${entry.id}-$period-library'),
+            style: FilledButton.styleFrom(minimumSize: const Size(150, 52)),
+            onPressed: picking || processing
+                ? null
+                : () => addPhoto(well, current, ImageSource.gallery),
+            icon: const Icon(Icons.photo_library),
+            label: const Text('Photo Library')),
+      ]),
       Wrap(spacing: 8, runSpacing: 8, children: [
         for (var index = 0; index < paths.length; index++)
           SizedBox(
               width: 105,
               child: Column(children: [
-                Image.file(File(paths[index]),
-                    width: 100,
-                    height: 85,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => const SizedBox(
-                        height: 85, child: Icon(Icons.broken_image))),
+                InkWell(
+                    key: ValueKey('${entry.id}-$period-preview-$index'),
+                    onTap: () => showDialog<void>(
+                        context: context,
+                        builder: (context) => Dialog(
+                                child: Stack(children: [
+                              InteractiveViewer(
+                                  child: Image.file(File(paths[index]),
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, __, ___) =>
+                                          const Padding(
+                                              padding: EdgeInsets.all(32),
+                                              child:
+                                                  Text('Photo unavailable')))),
+                              Positioned(
+                                  right: 0,
+                                  top: 0,
+                                  child: IconButton(
+                                      tooltip: 'Close photo',
+                                      onPressed: () => Navigator.pop(context),
+                                      icon: const Icon(Icons.close))),
+                            ]))),
+                    child: Image.file(File(paths[index]),
+                        width: 100,
+                        height: 85,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => const SizedBox(
+                            height: 85, child: Icon(Icons.broken_image)))),
                 Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                   IconButton(
                       tooltip: 'Replace photo',
-                      onPressed: () => addPhoto(well, current, replace: index),
+                      onPressed: picking || processing
+                          ? null
+                          : () => replacePhoto(well, current, paths[index]),
                       icon: const Icon(Icons.swap_horiz)),
                   IconButton(
                       tooltip: 'Remove photo',
-                      onPressed: () {
-                        setState(() => paths.removeAt(index));
-                        save();
-                      },
+                      onPressed: picking || processing
+                          ? null
+                          : () {
+                              setState(() {
+                                paths.removeAt(index);
+                                processingMessages.clear();
+                              });
+                              save();
+                            },
                       icon: const Icon(Icons.delete_outline)),
                 ]),
               ])),
-        OutlinedButton.icon(
-            onPressed: () => addPhoto(well, current),
-            icon: const Icon(Icons.add_a_photo),
-            label: const Text('Add photo')),
       ]),
     ]);
   }
@@ -427,8 +554,6 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                 save();
               },
               child: const Text('Use scheduled time')),
-          photos(well, current),
-          const SizedBox(height: 12),
           const Text(
               'Photo-extracted or manually entered readings. Blank values require review.'),
           for (final name in required.where((name) =>
@@ -454,51 +579,63 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
       'Injection gas (MCF/day)': well.injectionRate(schedule),
       'Buyback gas (MCF/day)': well.buybackRate(schedule),
     };
-    return ExpansionTile(
-      key: ValueKey(entry.id),
-      title:
-          Text(entry.name, style: const TextStyle(fontWeight: FontWeight.bold)),
-      subtitle: Text(well.included ? 'Included' : 'Excluded'),
-      childrenPadding: const EdgeInsets.all(12),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        Text(entry.name, style: Theme.of(context).textTheme.titleLarge),
         SwitchListTile(
             title: const Text('Include in text update'),
             value: well.included,
-            onChanged: (value) {
-              setState(() => well.included = value);
-              save();
-            }),
-        readingGroup(well, false),
-        readingGroup(well, true),
+            onChanged: processing
+                ? null
+                : (value) {
+                    setState(() => well.included = value);
+                    save();
+                  }),
+        photos(entry, well, false),
+        photos(entry, well, true),
         ExpansionTile(
-            title: const Text('Calculated rates and review'),
-            children: [
-              for (final rate in rates.entries)
-                ListTile(
-                    title: Text(rate.key),
-                    subtitle: Text(rate.value.warning ?? ''),
-                    trailing:
-                        Text(rate.value.value?.toStringAsFixed(2) ?? '—')),
-              if ((well.current['Static pressure (flowline)'] ?? '').isEmpty ||
-                  (well.current['Tubing pressure'] ?? '').isEmpty ||
-                  (well.current['Casing pressure'] ?? '').isEmpty)
-                const ListTile(
-                    title: Text('Missing pressure readings require review')),
-            ]),
-        ExpansionTile(
-            title: const Text('Saved manual inputs'),
-            childrenPadding: const EdgeInsets.all(12),
-            children: [
-              for (final label in flywheelManualFields) ...[
-                field(label, well.manual),
-                if (label == 'Sand Produced')
-                  dropdown(
-                      'Sand unit',
-                      well.sandUnit,
-                      ['Cups', 'Gallons', 'Pounds'],
-                      (value) => well.sandUnit = value),
-              ],
-            ]),
+          key: ValueKey(entry.id),
+          title: const Text('Review readings',
+              style: TextStyle(fontWeight: FontWeight.bold)),
+          subtitle: Text(well.included ? 'Included' : 'Excluded'),
+          childrenPadding: const EdgeInsets.all(12),
+          children: [
+            readingGroup(well, false),
+            readingGroup(well, true),
+            ExpansionTile(
+                title: const Text('Calculated rates and review'),
+                children: [
+                  for (final rate in rates.entries)
+                    ListTile(
+                        title: Text(rate.key),
+                        subtitle: Text(rate.value.warning ?? ''),
+                        trailing:
+                            Text(rate.value.value?.toStringAsFixed(2) ?? '—')),
+                  if ((well.current['Static pressure (flowline)'] ?? '')
+                          .isEmpty ||
+                      (well.current['Tubing pressure'] ?? '').isEmpty ||
+                      (well.current['Casing pressure'] ?? '').isEmpty)
+                    const ListTile(
+                        title:
+                            Text('Missing pressure readings require review')),
+                ]),
+            ExpansionTile(
+                title: const Text('Saved manual inputs'),
+                childrenPadding: const EdgeInsets.all(12),
+                children: [
+                  for (final label in flywheelManualFields) ...[
+                    field(label, well.manual),
+                    if (label == 'Sand Produced')
+                      dropdown(
+                          'Sand unit',
+                          well.sandUnit,
+                          ['Cups', 'Gallons', 'Pounds'],
+                          (value) => well.sandUnit = value),
+                  ],
+                ]),
+          ],
+        ),
       ],
     );
   }
@@ -554,7 +691,8 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                     Text(
                         'Report: ${DateFormat('MM/dd/yyyy h:mm a').format(schedule.report)}'),
                     TextButton.icon(
-                        onPressed: startNewReport,
+                        onPressed:
+                            processing || picking ? null : startNewReport,
                         icon: const Icon(Icons.note_add_outlined),
                         label: const Text('Start new report')),
                     if (!widget.extractor.available)
@@ -565,9 +703,21 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                     SizedBox(
                         width: double.infinity,
                         child: FilledButton.icon(
-                            onPressed: processing ? null : processPhotos,
+                            onPressed:
+                                processing || picking ? null : processPhotos,
                             icon: const Icon(Icons.document_scanner),
                             label: const Text('Process Photos'))),
+                    if (processing) ...[
+                      const LinearProgressIndicator(),
+                      Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child:
+                              Text(processingStatus ?? 'Preparing photos...'))
+                    ],
+                    for (final message in processingMessages)
+                      Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Text(message)),
                     for (final entry in job!.resolvedWellEntries)
                       review(entry, draft.forWell(entry.id)),
                     const SizedBox(height: 20),
