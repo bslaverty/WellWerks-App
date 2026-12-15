@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../models/job_setup.dart';
 import '../services/flywheel_shift_service.dart';
 import '../services/flywheel_on_device_ocr.dart';
+import '../services/flywheel_ocr_parser.dart';
 import '../services/job_storage_service.dart';
 import '../utils/flywheel_shift_calculations.dart';
 import '../widgets/app_header.dart';
@@ -30,7 +31,7 @@ class FlywheelShiftChangeScreen extends StatefulWidget {
 }
 
 class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
-  final storage = FlywheelShiftStorage();
+  late final FlywheelShiftStorage storage;
   final jobs = JobStorageService();
   final picker = ImagePicker();
   JobSetup? job;
@@ -49,6 +50,8 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
   @override
   void initState() {
     super.initState();
+    storage =
+        FlywheelShiftStorage(documentsDirectory: widget.documentsDirectory);
     load();
   }
 
@@ -163,9 +166,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
       setState(() {
         processingMessages.clear();
         if (replace == null) {
-          list.add(path);
+          list.add(FlywheelShiftStorage.portablePhotoPath(path)!);
         } else {
-          list[index] = path;
+          list[index] = FlywheelShiftStorage.portablePhotoPath(path)!;
         }
       });
       save();
@@ -256,14 +259,35 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
           try {
             final images = <List<int>>[];
             for (final path in paths) {
-              images.add(await File(path).readAsBytes());
+              final photo = await storage.resolvePhoto(path);
+              if (photo == null || !await photo.exists()) {
+                throw const FileSystemException(
+                    'Photo unavailable. Please reselect it.');
+              }
+              images.add(await photo.readAsBytes());
             }
             final result = await widget.extractor.extract(images);
-            well.applyOcr(result, isCurrent: current);
-            ocrDiagnostics.add('$label\n${result.diagnostics}');
-            if (mounted && result.warnings.isNotEmpty) {
+            final required = requiredReadingFields(well, current);
+            final filteredWarnings = Map<String, String>.fromEntries(result
+                .warnings.entries
+                .where((entry) => required.contains(entry.key)));
+            well.applyOcr(FlywheelOcrResult(result.readings, filteredWarnings),
+                isCurrent: current);
+            final values = current ? well.current : well.previous;
+            final missingFields = required
+                .where((field) => (values[field] ?? '').trim().isEmpty)
+                .toList();
+            ocrDiagnostics.add(
+                '$label\n${result.diagnostics}\nRequired populated: ${required.length - missingFields.length}/${required.length}\nUnmatched required: ${missingFields.join(', ')}');
+            if (mounted && filteredWarnings.isNotEmpty) {
               setState(() => processingMessages.add(
-                  '$label: ${result.warnings.length} reading(s) need review'));
+                  '$label: ${filteredWarnings.length} reading(s) need review'));
+            }
+          } on FileSystemException catch (error) {
+            ocrDiagnostics.add('$label\nProcessing error: $error');
+            if (mounted) {
+              setState(() => processingMessages.add(
+                  '$label: Photo unavailable. Please remove or replace it.'));
             }
           } catch (error) {
             ocrDiagnostics.add('$label\nProcessing error: $error');
@@ -324,6 +348,34 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         ),
       );
 
+  Widget photoImage(String path, {bool thumbnail = false}) =>
+      FutureBuilder<File?>(
+        future: storage.resolvePhoto(path),
+        builder: (context, snapshot) {
+          final file = snapshot.data;
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const SizedBox(
+                width: 100,
+                height: 85,
+                child: Center(child: CircularProgressIndicator()));
+          }
+          if (file == null) {
+            return const SizedBox(
+                width: 100,
+                height: 85,
+                child: Text('Photo unavailable. Replace it.'));
+          }
+          return Image.file(file,
+              width: thumbnail ? 100 : null,
+              height: thumbnail ? 85 : null,
+              fit: thumbnail ? BoxFit.cover : BoxFit.contain,
+              errorBuilder: (_, __, ___) => const SizedBox(
+                  width: 100,
+                  height: 85,
+                  child: Text('Photo unavailable. Replace it.')));
+        },
+      );
+
   Widget photos(JobSetupWell entry, FlywheelWellDraft well, bool current) {
     final paths = current ? well.currentPhotos : well.previousPhotos;
     final period = current ? 'current' : 'previous';
@@ -370,13 +422,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                         builder: (context) => Dialog(
                                 child: Stack(children: [
                               InteractiveViewer(
-                                  child: Image.file(File(paths[index]),
-                                      fit: BoxFit.contain,
-                                      errorBuilder: (_, __, ___) =>
-                                          const Padding(
-                                              padding: EdgeInsets.all(32),
-                                              child:
-                                                  Text('Photo unavailable')))),
+                                  child: photoImage(paths[index])),
                               Positioned(
                                   right: 0,
                                   top: 0,
@@ -385,12 +431,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                                       onPressed: () => Navigator.pop(context),
                                       icon: const Icon(Icons.close))),
                             ]))),
-                    child: Image.file(File(paths[index]),
-                        width: 100,
-                        height: 85,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => const SizedBox(
-                            height: 85, child: Icon(Icons.broken_image)))),
+                    child: photoImage(paths[index], thumbnail: true)),
                 Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                   IconButton(
                       tooltip: 'Replace photo',
@@ -520,21 +561,37 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     save();
   }
 
-  Widget readingGroup(FlywheelWellDraft well, bool current) {
-    final values = current ? well.current : well.previous;
-    final warnings = current ? well.currentWarnings : well.previousWarnings;
-    final required = <String>{
+  Set<String> requiredReadingFields(FlywheelWellDraft well, bool current) {
+    final previous = well.previousTime ?? schedule.previous;
+    final currentTime = well.currentTime ?? schedule.current;
+    final crossedDay = previous.year != currentTime.year ||
+        previous.month != currentTime.month ||
+        previous.day != currentTime.day;
+    return {
       'Oil meter',
       'Water meter',
       'Sales gas meter',
       well.injectionField,
+      if (current && crossedDay && well.injectionSource == 'Today Total')
+        'Injection yesterday',
       if (well.buybackSource == 'Separate Buyback Meter') well.buybackField,
+      if (current &&
+          crossedDay &&
+          well.buybackSource == 'Separate Buyback Meter' &&
+          well.buybackAccumSource == 'Today Total')
+        'Buyback yesterday',
       if (current) ...[
         'Tubing pressure',
         'Casing pressure',
         'Static pressure (flowline)'
       ],
     };
+  }
+
+  Widget readingGroup(FlywheelWellDraft well, bool current) {
+    final values = current ? well.current : well.previous;
+    final warnings = current ? well.currentWarnings : well.previousWarnings;
+    final required = requiredReadingFields(well, current);
     final time = current
         ? well.currentTime ?? schedule.current
         : well.previousTime ?? schedule.previous;
@@ -565,7 +622,8 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               (values[name] ?? '').trim().isEmpty &&
               !warnings.containsKey(name)))
             ListTile(title: Text('$name: Missing reading requires review')),
-          for (final warning in warnings.entries)
+          for (final warning in warnings.entries
+              .where((entry) => required.contains(entry.key)))
             ListTile(title: Text('${warning.key}: ${warning.value}')),
           for (final label in flywheelReadingFields)
             field(label, values,

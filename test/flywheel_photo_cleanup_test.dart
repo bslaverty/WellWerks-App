@@ -45,7 +45,7 @@ void main() {
     await storage.save('other', other);
     expect(await shared.exists(), isFalse);
     expect((await storage.load('first')).forWell('one').previousPhotos,
-        [replacement.path]);
+        ['flywheel_photos/103.jpg']);
   });
 
   test('corrupt drafts and non-owned filenames prevent unsafe deletion',
@@ -96,5 +96,41 @@ void main() {
     expect(await oldPhoto.exists(), isFalse);
     expect(await newPhoto.exists(), isTrue);
     expect((await storage.load('job')).forWell('well').manual['Choke'], '32');
+  });
+
+  test('legacy absolute paths resolve in the current documents container',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final root = await Directory.systemTemp.createTemp('flywheel-migrate-');
+    addTearDown(() => root.delete(recursive: true));
+    final directory =
+        await Directory('${root.path}${Platform.pathSeparator}flywheel_photos')
+            .create();
+    final photo = File('${directory.path}${Platform.pathSeparator}123.jpg');
+    await photo.writeAsBytes([1]);
+    final storage = FlywheelShiftStorage(documentsDirectory: () async => root);
+    final draft = FlywheelShiftDraft();
+    draft
+        .forWell('well')
+        .previousPhotos
+        .add('/old/container/Documents/flywheel_photos/123.jpg');
+    await storage.save('legacy', draft);
+    final loaded = await storage.load('legacy');
+    expect(loaded.forWell('well').previousPhotos.single,
+        'flywheel_photos/123.jpg');
+    expect(
+        await (await storage
+                .resolvePhoto(loaded.forWell('well').previousPhotos.single))!
+            .readAsBytes(),
+        [1]);
+    final other = FlywheelShiftDraft();
+    other.forWell('well').currentPhotos.add('flywheel_photos/123.jpg');
+    await storage.save('other', other);
+    loaded.forWell('well').previousPhotos.clear();
+    await storage.save('legacy', loaded);
+    expect(await photo.exists(), isTrue);
+    other.forWell('well').currentPhotos.clear();
+    await storage.save('other', other);
+    expect(await photo.exists(), isFalse);
   });
 }

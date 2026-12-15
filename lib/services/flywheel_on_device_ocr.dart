@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import 'flywheel_ocr_parser.dart';
-import 'flywheel_shift_service.dart' show flywheelReadingFields;
 
 class FlywheelRecognitionPasses {
   const FlywheelRecognitionPasses(this.passes, this.errors);
@@ -85,9 +84,10 @@ class FlywheelOnDeviceExtractor {
         details.add('Photo $photoIndex, pass $passIndex:');
         for (final line in pass) {
           details.add(
-              '${line.text} (confidence ${line.confidence.toStringAsFixed(2)})');
+              '${line.text} (confidence ${line.confidence.toStringAsFixed(2)}, box ${line.left.toStringAsFixed(3)},${line.top.toStringAsFixed(3)},${line.width.toStringAsFixed(3)},${line.height.toStringAsFixed(3)})');
         }
         final parsed = parseFlywheelOcr([pass]);
+        details.add(parsed.diagnostics);
         warnings.addAll(parsed.warnings);
         ambiguous.addAll(parsed.warnings.entries
             .where((entry) =>
@@ -101,17 +101,18 @@ class FlywheelOnDeviceExtractor {
     }
     final readings = <String, String>{};
     for (final entry in candidates.entries) {
-      if (entry.value.length == 1 && !ambiguous.contains(entry.key)) {
-        readings[entry.key] = entry.value.single;
+      final numericValues = entry.value.map(double.tryParse).toSet();
+      if (numericValues.length == 1 &&
+          !numericValues.contains(null) &&
+          !ambiguous.contains(entry.key)) {
+        readings[entry.key] = entry.value.first;
         warnings.remove(entry.key);
       } else {
         warnings[entry.key] = 'Conflicting photo readings';
       }
     }
     details.add('Mapped: $readings');
-    details.add(
-        'Unmatched: ${flywheelReadingFields.where((field) => !readings.containsKey(field)).join(', ')}');
-    details.add('Questionable: $warnings');
+    details.add('Rejected candidates: $warnings');
     return FlywheelOcrResult(readings, warnings,
         diagnostics: details.join('\n'));
   }

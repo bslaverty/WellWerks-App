@@ -232,6 +232,21 @@ class FlywheelShiftStorage {
   static final Expando<_FlywheelSaveQueue> _saveQueues = Expando();
   final Future<Directory> Function() _documentsDirectory;
 
+  static String? portablePhotoPath(String path) {
+    final normalized = path.replaceAll('\\', '/');
+    final match =
+        RegExp(r'(?:^|/)flywheel_photos/(\d+\.jpg)$').firstMatch(normalized);
+    return match == null ? null : 'flywheel_photos/${match.group(1)}';
+  }
+
+  Future<File?> resolvePhoto(String path) async {
+    final relative = portablePhotoPath(path);
+    if (relative == null) return null;
+    final documents = await _documentsDirectory();
+    return File(
+        '${documents.path}${Platform.pathSeparator}flywheel_photos${Platform.pathSeparator}${relative.split('/').last}');
+  }
+
   static Set<String> _photoPaths(FlywheelShiftDraft draft) => {
         for (final well in draft.wells.values) ...well.previousPhotos,
         for (final well in draft.wells.values) ...well.currentPhotos,
@@ -245,8 +260,16 @@ class FlywheelShiftStorage {
           minute: prefs.getInt('${_prefix}minute') ?? 0);
     }
     try {
-      return FlywheelShiftDraft.fromJson(
-          jsonDecode(raw) as Map<String, dynamic>);
+      final draft =
+          FlywheelShiftDraft.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      for (final well in draft.wells.values) {
+        for (final paths in [well.previousPhotos, well.currentPhotos]) {
+          for (var index = 0; index < paths.length; index++) {
+            paths[index] = portablePhotoPath(paths[index]) ?? paths[index];
+          }
+        }
+      }
+      return draft;
     } catch (_) {
       return FlywheelShiftDraft();
     }
@@ -291,8 +314,13 @@ class FlywheelShiftStorage {
       final raw = prefs.getString(existingKey);
       if (raw == null) return;
       try {
-        removed.removeAll(_photoPaths(FlywheelShiftDraft.fromJson(
-            jsonDecode(raw) as Map<String, dynamic>)));
+        final referenced = _photoPaths(FlywheelShiftDraft.fromJson(
+            jsonDecode(raw) as Map<String, dynamic>));
+        final portableReferenced =
+            referenced.map(portablePhotoPath).whereType<String>().toSet();
+        removed.removeWhere((path) =>
+            referenced.contains(path) ||
+            portableReferenced.contains(portablePhotoPath(path)));
       } catch (_) {
         return;
       }
@@ -309,7 +337,9 @@ class FlywheelShiftStorage {
       }
       final canonicalDirectory = await directory.resolveSymbolicLinks();
       for (final path in removed) {
-        final file = File(path).absolute;
+        final resolved = await resolvePhoto(path);
+        if (resolved == null) continue;
+        final file = resolved.absolute;
         if (file.parent.path != directory.path ||
             !RegExp(r'^\d+\.jpg$').hasMatch(file.uri.pathSegments.last)) {
           continue;

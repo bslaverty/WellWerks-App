@@ -27,7 +27,12 @@ class FlywheelOcrResult {
 FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
   final candidates = <String, List<String>>{};
   final warnings = <String, String>{};
-  final number = RegExp(r'^-?\d+(?:\.\d+)?$');
+  final diagnostics = <String>[];
+  final number = RegExp(r'^(-?\d+(?:\.\d+)?)\s*(?:PSI(?:G)?|BBL|MCF)?$',
+      caseSensitive: false);
+  final todayLabel = RegExp(r'\bT(?:O)?DAY\b', caseSensitive: false);
+  final yesterdayLabel =
+      RegExp(r'\b(?:YESTERDAY|Y\s*[- ]?\s*DAY)\b', caseSensitive: false);
   final suffix = RegExp(
       r'(?:[:=]\s*|\s+)(-?\d+(?:\.\d+)?)\s*(?:PSI(?:G)?|BBL|MCF)?\s*$',
       caseSensitive: false);
@@ -55,6 +60,71 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
         RegExp(r'\b(?:PIT[\s-]*4103|FLOW\s*LINE)\b', caseSensitive: false),
   };
   for (final lines in photos) {
+    final beijerRows = <String, FlywheelOcrLine>{};
+    final rowGroups = <String, List<FlywheelOcrLine>>{
+      'rate': [],
+      'today': [],
+      'yesterday': [],
+      'total': []
+    };
+    for (final line in lines) {
+      final text = line.text;
+      final String? row = rate.hasMatch(text)
+          ? 'rate'
+          : todayLabel.hasMatch(text) &&
+                  RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(text)
+              ? 'today'
+              : yesterdayLabel.hasMatch(text) &&
+                      RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(text)
+                  ? 'yesterday'
+                  : RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(text)
+                      ? 'total'
+                      : null;
+      if (row != null) rowGroups[row]!.add(line);
+    }
+    for (final entry in rowGroups.entries) {
+      if (entry.value.length == 1 && entry.value.single.confidence >= .8) {
+        beijerRows[entry.key] = entry.value.single;
+      }
+    }
+    final meterAnchors = <String, FlywheelOcrLine>{};
+    for (final entry in meterNames.entries) {
+      final matches = lines
+          .where((line) =>
+              entry.value.hasMatch(line.text) &&
+              line.confidence >= .8 &&
+              !RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(line.text))
+          .toList();
+      if (matches.length == 1) meterAnchors[entry.key] = matches.single;
+    }
+    final orderedMeters = ['sales', 'injection', 'oil', 'water'];
+    final knownColumns = orderedMeters.where(meterAnchors.containsKey).toList();
+    final validOrder = List.generate(
+            knownColumns.length - (knownColumns.isEmpty ? 0 : 1),
+            (index) =>
+                meterAnchors[knownColumns[index]]!.left <
+                meterAnchors[knownColumns[index + 1]]!.left)
+        .every((valid) => valid);
+    final rowOrder = ['rate', 'today', 'yesterday', 'total'];
+    final knownRows = rowOrder.where(beijerRows.containsKey).toList();
+    final validRows = List.generate(
+        knownRows.length - (knownRows.isEmpty ? 0 : 1),
+        (index) =>
+            beijerRows[knownRows[index]]!.top <
+            beijerRows[knownRows[index + 1]]!.top).every((valid) => valid);
+    final established = knownColumns.length >= 2 &&
+        knownRows.length >= 3 &&
+        validOrder &&
+        validRows;
+    if (established) {
+      diagnostics.add(
+          'Beijer meter regions: ${knownColumns.map((name) => '$name x=${meterAnchors[name]!.left.toStringAsFixed(3)}').join(', ')}');
+      diagnostics.add(
+          'Rejected unlabeled pressure positions: pressure rows are not independently anchored');
+    } else {
+      diagnostics.add(
+          'Beijer positional fallback rejected: insufficient ordered meter and row anchors');
+    }
     final headers = <String, List<FlywheelOcrLine>>{};
     for (final meter in meterNames.entries) {
       headers[meter.key] = lines
@@ -71,10 +141,8 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
             !RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(row.text)) {
           continue;
         }
-        final today =
-            RegExp(r'\bTODAY\b', caseSensitive: false).hasMatch(row.text);
-        final yesterday =
-            RegExp(r'\bYESTERDAY\b', caseSensitive: false).hasMatch(row.text);
+        final today = todayLabel.hasMatch(row.text);
+        final yesterday = yesterdayLabel.hasMatch(row.text);
         if (today && yesterday) continue;
         for (final header in activeHeaders) {
           final meter = header.key;
@@ -99,24 +167,48 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
             final vertical =
                 ((line.top + line.height / 2) - (row.top + row.height / 2))
                     .abs();
+            final distances = activeHeaders
+                .map((item) => (center -
+                        (item.value.single.left + item.value.single.width / 2))
+                    .abs())
+                .toList();
+            final ownDistance =
+                (center - (heading.left + heading.width / 2)).abs();
+            final nearest = distances
+                        .where(
+                            (distance) => (distance - ownDistance).abs() < .005)
+                        .length ==
+                    1 &&
+                distances.every((distance) => distance >= ownDistance - .001);
+            final nearestOther = distances
+                .where((distance) => (distance - ownDistance).abs() >= .005)
+                .toList()
+              ..sort();
             return number.hasMatch(line.text.trim()) &&
                 vertical <=
                     (row.height > line.height ? row.height : line.height) *
                         0.6 &&
-                center >= heading.left &&
-                center <= heading.left + heading.width &&
+                nearest &&
+                nearestOther.isNotEmpty &&
+                ownDistance < nearestOther.first * .75 &&
+                center >= heading.left - .02 &&
+                center <= heading.left + heading.width + .02 &&
                 line.left >= row.left + row.width - 0.01;
           }).toList();
-          if (heading.confidence < 0.8 ||
+          if (values.isEmpty) {
+            warnings.putIfAbsent(field, () => 'Unreadable photo reading');
+          } else if (values.length != 1) {
+            warnings[field] = 'Ambiguous photo readings';
+          } else if (heading.confidence < 0.8 ||
               row.confidence < 0.8 ||
-              values.length != 1 ||
               values.single.confidence < 0.8) {
-            warnings[field] =
-                'Unreadable, low-confidence, or ambiguous photo reading';
+            warnings[field] = 'Low-confidence photo reading';
           } else {
+            diagnostics.add(
+                'Candidate $field=${values.single.text.trim()} in ${header.key} region at ${values.single.left.toStringAsFixed(3)},${values.single.top.toStringAsFixed(3)}');
             candidates
                 .putIfAbsent(field, () => [])
-                .add(values.single.text.trim());
+                .add(number.firstMatch(values.single.text.trim())!.group(1)!);
           }
         }
       }
@@ -143,9 +235,8 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
             .map((entry) => entry.key)
             .toSet();
         final meters = localMeters.isNotEmpty ? localMeters : photoMeters;
-        final today = RegExp(r'\bTODAY\b', caseSensitive: false).hasMatch(text);
-        final yesterday =
-            RegExp(r'\bYESTERDAY\b', caseSensitive: false).hasMatch(text);
+        final today = todayLabel.hasMatch(text);
+        final yesterday = yesterdayLabel.hasMatch(text);
         if (meters.length == 1 && !(today && yesterday)) {
           final meter = meters.single;
           if (meter == 'injection' || meter == 'buyback') {
@@ -187,7 +278,7 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
           .toList();
       final values = <String>[
         if (inlineValid) inline,
-        ...nearby.map((line) => line.text.trim())
+        ...nearby.map((line) => number.firstMatch(line.text.trim())!.group(1)!)
       ];
       if (values.length > 1) {
         warnings[field] = 'Ambiguous photo readings';
@@ -208,5 +299,8 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
       warnings[entry.key] = 'Conflicting or ambiguous photo readings';
     }
   }
-  return FlywheelOcrResult(readings, warnings);
+  diagnostics.add('Selected: $readings');
+  diagnostics.add('Rejected: $warnings');
+  return FlywheelOcrResult(readings, warnings,
+      diagnostics: diagnostics.join('\n'));
 }

@@ -207,9 +207,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('OCR Diagnostics'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Flowline 125.5 (confidence 0.99)'),
+    expect(find.textContaining('Flowline 125.5 (confidence 0.99,'),
         findsOneWidget);
-    expect(find.textContaining('Unmatched:'), findsOneWidget);
+    expect(find.textContaining('Unmatched required:'), findsOneWidget);
     String? copied;
     tester.binding.defaultBinaryMessenger
         .setMockMethodCallHandler(SystemChannels.platform, (call) async {

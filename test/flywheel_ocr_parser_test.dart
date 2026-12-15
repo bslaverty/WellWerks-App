@@ -45,6 +45,131 @@ void main() {
     expect(result.warnings, isEmpty);
   });
 
+  test(
+      'out-of-order Beijer observations map meters without shifting missing values',
+      () {
+    final observations = [
+      line('Water Meter', .52, left: .78, width: .15),
+      line('Oil Meter', .52, left: .57, width: .15),
+      line('Gas Lift Meter', .52, left: .36, width: .15),
+      line('Production Meter', .52, left: .16, width: .15),
+      line('Flow Rate BBL', .58, left: .01, width: .12),
+      line('Tday Total BBL', .66, left: .01, width: .12),
+      line('Yday Total BBL', .74, left: .01, width: .12),
+      line('Total BBL', .82, left: .01, width: .12),
+      line('19959', .82, left: .82, width: .07),
+      line('156', .82, left: .61, width: .07),
+      line('4638', .82, left: .20, width: .07),
+      line('5096', .74, left: .82, width: .07),
+      line('2263', .66, left: .82, width: .07),
+      line('115 PSI', .36, left: .05, width: .12),
+      line('91 PSI', .20, left: .45, width: .12),
+      line('2230 PSI', .12, left: .05, width: .12),
+      line('282 PSI', .24, left: .05, width: .12),
+    ];
+    final result = parseFlywheelOcr([observations.reversed.toList()]);
+    expect(result.readings, isNot(contains('Tubing pressure')));
+    expect(result.readings, isNot(contains('Casing pressure')));
+    expect(result.readings, isNot(contains('Static pressure (flowline)')));
+    expect(result.diagnostics,
+        contains('pressure rows are not independently anchored'));
+    expect(result.readings['Water meter'], '19959');
+    expect(result.readings['Oil meter'], '156');
+    expect(result.readings['Sales gas meter'], '4638');
+    expect(result.readings, isNot(contains('Injection cumulative')));
+  });
+
+  test('identical OCR passes do not conflict', () async {
+    const channel = MethodChannel('wellwerks/flywheel_vision');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final observed = {
+      'text': 'Flowline 115',
+      'left': .1,
+      'top': .1,
+      'width': .4,
+      'height': .1,
+      'confidence': .95
+    };
+    messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {
+              'passes': [
+                [observed],
+                [
+                  {...observed, 'text': 'Flowline 115.0'}
+                ]
+              ],
+              'errors': []
+            });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final result =
+        await FlywheelOnDeviceExtractor(_TestVisionRecognizer()).extract([
+      [1]
+    ]);
+    expect(result.readings['Static pressure (flowline)'], '115');
+    expect(result.warnings, isNot(contains('Static pressure (flowline)')));
+    expect(result.diagnostics, contains('box'));
+  });
+
+  test('an unreadable table cell in one pass does not reject another pass',
+      () async {
+    const channel = MethodChannel('wellwerks/flywheel_vision');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    Map<String, Object> observed(String text, double left, double top,
+            {double width = .15}) =>
+        {
+          'text': text,
+          'left': left,
+          'top': top,
+          'width': width,
+          'height': .04,
+          'confidence': .99
+        };
+    final labels = [
+      observed('Production Meter', .2, .1),
+      observed('Water Meter', .7, .1),
+      observed('Total', .01, .3),
+    ];
+    messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {
+              'passes': [
+                labels,
+                [
+                  ...labels,
+                  observed('4638', .23, .3, width: .05),
+                  observed('19959', .73, .3, width: .05)
+                ]
+              ],
+              'errors': []
+            });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final result =
+        await FlywheelOnDeviceExtractor(_TestVisionRecognizer()).extract([
+      [1]
+    ]);
+    expect(result.readings['Sales gas meter'], '4638');
+    expect(result.readings['Water meter'], '19959');
+  });
+
+  test('matches abbreviated totals and unit-suffixed values', () {
+    final result = parseFlywheelOcr([
+      [
+        line('Injection Meter', .05),
+        line('Tday Total BBL', .2),
+        line('-526 BBL', .2, left: .6),
+        line('Y-Day Total BBL', .3),
+        line('478 BBL', .3, left: .6)
+      ],
+      [line('Flowline', .1), line('115 PSI', .1, left: .6)],
+    ]);
+    expect(result.readings['Injection today'], '-526');
+    expect(result.readings['Injection yesterday'], '478');
+    expect(result.readings['Static pressure (flowline)'], '115');
+  });
+
   test('distinguishes flow rate and separate injection daily totals', () {
     final result = parseFlywheelOcr([
       [
