@@ -17,9 +17,11 @@ class FlywheelOcrLine {
 }
 
 class FlywheelOcrResult {
-  const FlywheelOcrResult(this.readings, this.warnings);
+  const FlywheelOcrResult(this.readings, this.warnings,
+      {this.diagnostics = ''});
   final Map<String, String> readings;
   final Map<String, String> warnings;
+  final String diagnostics;
 }
 
 FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
@@ -38,8 +40,10 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
   final meterNames = <String, RegExp>{
     'oil': RegExp(r'\bOIL\b', caseSensitive: false),
     'water': RegExp(r'\bWATER\b', caseSensitive: false),
-    'sales': RegExp(r'\bSALES\s*GAS\b', caseSensitive: false),
-    'injection': RegExp(r'\b(?:INJECTION|INJ)\b', caseSensitive: false),
+    'sales':
+        RegExp(r'\b(?:SALES\s*GAS|PRODUCTION\s*METER)\b', caseSensitive: false),
+    'injection':
+        RegExp(r'\b(?:INJECTION|INJ|GAS\s*LIFT)\b', caseSensitive: false),
     'buyback': RegExp(r'\bBUY\s*BACK\b', caseSensitive: false),
   };
   final pressures = <String, RegExp>{
@@ -51,6 +55,72 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
         RegExp(r'\b(?:PIT[\s-]*4103|FLOW\s*LINE)\b', caseSensitive: false),
   };
   for (final lines in photos) {
+    final headers = <String, List<FlywheelOcrLine>>{};
+    for (final meter in meterNames.entries) {
+      headers[meter.key] = lines
+          .where((line) =>
+              meter.value.hasMatch(line.text) &&
+              !RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(line.text))
+          .toList();
+    }
+    final activeHeaders =
+        headers.entries.where((entry) => entry.value.length == 1).toList();
+    if (activeHeaders.length > 1) {
+      for (final row in lines) {
+        if (rate.hasMatch(row.text) ||
+            !RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(row.text)) {
+          continue;
+        }
+        final today =
+            RegExp(r'\bTODAY\b', caseSensitive: false).hasMatch(row.text);
+        final yesterday =
+            RegExp(r'\bYESTERDAY\b', caseSensitive: false).hasMatch(row.text);
+        if (today && yesterday) continue;
+        for (final header in activeHeaders) {
+          final meter = header.key;
+          final heading = header.value.single;
+          if (heading.top >= row.top) continue;
+          final String? field;
+          if (meter == 'injection' || meter == 'buyback') {
+            field =
+                '${meter == 'injection' ? 'Injection' : 'Buyback'} ${today ? 'today' : yesterday ? 'yesterday' : 'cumulative'}';
+          } else {
+            field = today || yesterday
+                ? null
+                : {
+                    'oil': 'Oil meter',
+                    'water': 'Water meter',
+                    'sales': 'Sales gas meter'
+                  }[meter];
+          }
+          if (field == null) continue;
+          final values = lines.where((line) {
+            final center = line.left + line.width / 2;
+            final vertical =
+                ((line.top + line.height / 2) - (row.top + row.height / 2))
+                    .abs();
+            return number.hasMatch(line.text.trim()) &&
+                vertical <=
+                    (row.height > line.height ? row.height : line.height) *
+                        0.6 &&
+                center >= heading.left &&
+                center <= heading.left + heading.width &&
+                line.left >= row.left + row.width - 0.01;
+          }).toList();
+          if (heading.confidence < 0.8 ||
+              row.confidence < 0.8 ||
+              values.length != 1 ||
+              values.single.confidence < 0.8) {
+            warnings[field] =
+                'Unreadable, low-confidence, or ambiguous photo reading';
+          } else {
+            candidates
+                .putIfAbsent(field, () => [])
+                .add(values.single.text.trim());
+          }
+        }
+      }
+    }
     final photoMeters = meterNames.entries
         .where((entry) => lines.any((line) => entry.value.hasMatch(line.text)))
         .map((entry) => entry.key)
@@ -119,11 +189,12 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
         if (inlineValid) inline,
         ...nearby.map((line) => line.text.trim())
       ];
-      if (label.confidence < 0.8 ||
-          values.length != 1 ||
+      if (values.length > 1) {
+        warnings[field] = 'Ambiguous photo readings';
+      } else if (label.confidence < 0.8 ||
+          values.isEmpty ||
           nearby.any((line) => line.confidence < 0.8)) {
-        warnings[field] =
-            'Unreadable, low-confidence, or ambiguous photo reading';
+        warnings[field] = 'Unreadable or low-confidence photo reading';
       } else {
         candidates.putIfAbsent(field, () => []).add(values.single);
       }

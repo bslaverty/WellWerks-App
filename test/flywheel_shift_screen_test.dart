@@ -203,6 +203,29 @@ void main() {
         '125.5');
     expect(processed.forWell('beta-id').current['Static pressure (flowline)'],
         '125.5');
+    await tester.ensureVisible(find.text('OCR Diagnostics'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OCR Diagnostics'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Flowline 125.5 (confidence 0.99)'),
+        findsOneWidget);
+    expect(find.textContaining('Unmatched:'), findsOneWidget);
+    String? copied;
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String?;
+      }
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.ensureVisible(find.text('Copy Diagnostics'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Copy Diagnostics'));
+    await tester.pump();
+    expect(copied, contains('Alpha: Previous Readings'));
+    expect(copied, contains('Mapped:'));
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
     tester.binding.imageCache.clear();

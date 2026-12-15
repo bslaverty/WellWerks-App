@@ -40,6 +40,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
   bool picking = false;
   String? processingStatus;
   final List<String> processingMessages = [];
+  final List<String> ocrDiagnostics = [];
   int readingRevision = 0;
   Future<void> pendingSave = Future.value();
   FlywheelSchedule get schedule => FlywheelSchedule.upcoming(
@@ -237,6 +238,8 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     }
     setState(() {
       processing = true;
+      ocrDiagnostics.clear();
+      ocrDiagnostics.addAll(missing);
       processingMessages
         ..clear()
         ..addAll(missing);
@@ -257,11 +260,13 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
             }
             final result = await widget.extractor.extract(images);
             well.applyOcr(result, isCurrent: current);
+            ocrDiagnostics.add('$label\n${result.diagnostics}');
             if (mounted && result.warnings.isNotEmpty) {
               setState(() => processingMessages.add(
                   '$label: ${result.warnings.length} reading(s) need review'));
             }
-          } catch (_) {
+          } catch (error) {
+            ocrDiagnostics.add('$label\nProcessing error: $error');
             if (mounted) {
               setState(() => processingMessages.add(
                   '$label: Photo processing failed. Enter readings manually.'));
@@ -718,6 +723,30 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                       Padding(
                           padding: const EdgeInsets.symmetric(vertical: 4),
                           child: Text(message)),
+                    ExpansionTile(
+                      title: const Text('OCR Diagnostics'),
+                      children: [
+                        SelectableText(ocrDiagnostics.isEmpty
+                            ? 'No photos processed yet.'
+                            : ocrDiagnostics.join('\n\n')),
+                        TextButton.icon(
+                          onPressed: ocrDiagnostics.isEmpty
+                              ? null
+                              : () async {
+                                  await Clipboard.setData(ClipboardData(
+                                      text: ocrDiagnostics.join('\n\n')));
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(
+                                            content: Text(
+                                                'OCR diagnostics copied')));
+                                  }
+                                },
+                          icon: const Icon(Icons.copy),
+                          label: const Text('Copy Diagnostics'),
+                        ),
+                      ],
+                    ),
                     for (final entry in job!.resolvedWellEntries)
                       review(entry, draft.forWell(entry.id)),
                     const SizedBox(height: 20),

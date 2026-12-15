@@ -5,6 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:wellwerks/services/flywheel_on_device_ocr.dart';
 import 'package:wellwerks/utils/flywheel_shift_calculations.dart';
 
+class _TestVisionRecognizer extends AppleVisionTextRecognizer {
+  @override
+  bool get available => true;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   FlywheelOcrLine line(String text, double top,
@@ -71,6 +76,182 @@ void main() {
       'Buyback yesterday': '10',
       'Buyback cumulative': '300'
     });
+  });
+
+  test('recognizes production and gas lift meter headings', () {
+    final result = parseFlywheelOcr([
+      [
+        line('Production Meter', 0.05),
+        line('Total', 0.2),
+        line('4638', 0.2, left: 0.6)
+      ],
+      [
+        line('Gas Lift Meter', 0.05),
+        line('Total', 0.2),
+        line('4785', 0.2, left: 0.6)
+      ],
+    ]);
+    expect(result.readings,
+        {'Sales gas meter': '4638', 'Injection cumulative': '4785'});
+  });
+
+  test('matches total rows to separate meter columns and ignores flow rate',
+      () {
+    final result = parseFlywheelOcr([
+      [
+        line('Production Meter', .05, left: .35, width: .2),
+        line('Gas Lift Meter', .05, left: .7, width: .2),
+        line('Flow Rate', .15, left: .02, width: .2),
+        line('900', .15, left: .4, width: .08),
+        line('800', .15, left: .75, width: .08),
+        line('Total', .25, left: .02, width: .2),
+        line('4638', .25, left: .4, width: .08),
+        line('4785', .25, left: .75, width: .08),
+      ]
+    ]);
+    expect(result.readings,
+        {'Sales gas meter': '4638', 'Injection cumulative': '4785'});
+  });
+
+  test('conflicting Vision passes are flagged and diagnostics retain errors',
+      () async {
+    const channel = MethodChannel('wellwerks/flywheel_vision');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {
+              'passes': [
+                [
+                  {
+                    'text': 'Flowline 113',
+                    'left': .1,
+                    'top': .1,
+                    'width': .4,
+                    'height': .1,
+                    'confidence': .95
+                  }
+                ],
+                [
+                  {
+                    'text': 'Flowline 115',
+                    'left': .1,
+                    'top': .1,
+                    'width': .4,
+                    'height': .1,
+                    'confidence': .94
+                  }
+                ],
+              ],
+              'errors': ['contrast recognition failed'],
+            });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final extractor = FlywheelOnDeviceExtractor(_TestVisionRecognizer());
+    final result = await extractor.extract([
+      [1, 2]
+    ]);
+    expect(result.readings, isNot(contains('Static pressure (flowline)')));
+    expect(result.warnings['Static pressure (flowline)'],
+        'Conflicting photo readings');
+    expect(result.diagnostics, contains('contrast recognition failed'));
+    expect(result.diagnostics, contains('confidence 0.95'));
+  });
+
+  test('field readings map and calculate for both supplied wells', () {
+    List<List<FlywheelOcrLine>> photos(
+            {required String water,
+            required String oil,
+            required String sales,
+            required String injection,
+            String? today,
+            String? casing,
+            String? tubing,
+            String? flowline}) =>
+        [
+          [
+            line('Water Meter', .05),
+            line('Total', .2),
+            line(water, .2, left: .6)
+          ],
+          [line('Oil Meter', .05), line('Total', .2), line(oil, .2, left: .6)],
+          [
+            line('Production Meter', .05),
+            line('Total', .2),
+            line(sales, .2, left: .6)
+          ],
+          [
+            line('Gas Lift Meter', .05),
+            line('Total', .2),
+            line(injection, .2, left: .6),
+            if (today != null) ...[
+              line('Today Total', .3),
+              line(today, .3, left: .6)
+            ]
+          ],
+          if (casing != null)
+            [
+              line('Casing', .1),
+              line(casing, .1, left: .6),
+              line('Tubing', .2),
+              line(tubing!, .2, left: .6),
+              line('Flowline', .3),
+              line(flowline!, .3, left: .6)
+            ],
+        ];
+    final schedule =
+        FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4), 5, 10);
+    final first = FlywheelWellDraft();
+    first.applyOcr(
+        parseFlywheelOcr(photos(
+            water: '19763', oil: '153', sales: '4582', injection: '4732')),
+        isCurrent: false);
+    first.applyOcr(
+        parseFlywheelOcr(photos(
+            water: '19959',
+            oil: '156',
+            sales: '4638',
+            injection: '4785',
+            casing: '292',
+            tubing: '2157',
+            flowline: '113')),
+        isCurrent: true);
+    expect(first.rate('Water meter', schedule).value, 196);
+    expect(first.rate('Oil meter', schedule).value, 3);
+    expect(first.rate('Sales gas meter', schedule, gas: true).value, 1344);
+    expect(first.injectionRate(schedule).value, 1272);
+    expect(first.buybackRate(schedule).value, 1272);
+    expect(first.current['Static pressure (flowline)'], '113');
+    expect(first.current['Casing pressure'], '292');
+    expect(first.current['Tubing pressure'], '2157');
+
+    final second = FlywheelWellDraft(injectionSource: 'Today Total');
+    second.applyOcr(
+        parseFlywheelOcr(photos(
+            water: '17250',
+            oil: '38',
+            sales: '4051',
+            injection: '47',
+            today: '478')),
+        isCurrent: false);
+    second.applyOcr(
+        parseFlywheelOcr(photos(
+            water: '17439',
+            oil: '38',
+            sales: '4105',
+            injection: '46',
+            today: '526',
+            casing: '281',
+            tubing: '2226',
+            flowline: '115')),
+        isCurrent: true);
+    expect(second.rate('Water meter', schedule).value, 189);
+    expect(second.rate('Oil meter', schedule).value, 0);
+    expect(second.rate('Sales gas meter', schedule, gas: true).value, 1296);
+    expect(second.injectionRate(schedule).value, 1152);
+    expect(second.buybackRate(schedule).value, 1152);
+    expect(second.current['Static pressure (flowline)'], '115');
+    expect(second.current['Casing pressure'], '281');
+    expect(second.current['Tubing pressure'], '2226');
   });
 
   test('omits low confidence, ambiguous, and conflicting readings', () {

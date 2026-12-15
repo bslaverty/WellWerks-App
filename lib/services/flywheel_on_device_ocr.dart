@@ -3,6 +3,13 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import 'flywheel_ocr_parser.dart';
+import 'flywheel_shift_service.dart' show flywheelReadingFields;
+
+class FlywheelRecognitionPasses {
+  const FlywheelRecognitionPasses(this.passes, this.errors);
+  final List<List<FlywheelOcrLine>> passes;
+  final List<String> errors;
+}
 
 abstract class FlywheelTextRecognizer {
   bool get available;
@@ -18,19 +25,33 @@ class AppleVisionTextRecognizer implements FlywheelTextRecognizer {
 
   @override
   Future<List<FlywheelOcrLine>> recognize(Uint8List photo) async {
-    final result = await _channel.invokeListMethod<dynamic>('recognize', photo);
+    final passes = await recognizePasses(photo);
+    return passes.passes.first;
+  }
+
+  Future<FlywheelRecognitionPasses> recognizePasses(Uint8List photo) async {
+    final result = await _channel.invokeMethod<dynamic>('recognize', photo);
     if (result == null) throw StateError('No OCR result returned');
-    return result.map((item) {
-      final line = Map<String, dynamic>.from(item as Map);
-      return FlywheelOcrLine(
-        text: line['text'] as String,
-        left: (line['left'] as num).toDouble(),
-        top: (line['top'] as num).toDouble(),
-        width: (line['width'] as num).toDouble(),
-        height: (line['height'] as num).toDouble(),
-        confidence: (line['confidence'] as num).toDouble(),
-      );
-    }).toList();
+    final rawPasses =
+        result is List ? [result] : (result as Map)['passes'] as List;
+    if (rawPasses.isEmpty) throw StateError('No OCR passes returned');
+    final passes = rawPasses
+        .map((pass) => (pass as List).map((item) {
+              final line = Map<String, dynamic>.from(item as Map);
+              return FlywheelOcrLine(
+                text: line['text'] as String,
+                left: (line['left'] as num).toDouble(),
+                top: (line['top'] as num).toDouble(),
+                width: (line['width'] as num).toDouble(),
+                height: (line['height'] as num).toDouble(),
+                confidence: (line['confidence'] as num).toDouble(),
+              );
+            }).toList())
+        .toList();
+    final errors = result is Map && result['errors'] is List
+        ? (result['errors'] as List).map((value) => value.toString()).toList()
+        : <String>[];
+    return FlywheelRecognitionPasses(passes, errors);
   }
 }
 
@@ -43,10 +64,55 @@ class FlywheelOnDeviceExtractor {
     if (!available) {
       throw StateError('On-device photo recognition is unavailable');
     }
-    final lines = <List<FlywheelOcrLine>>[];
+    final candidates = <String, Set<String>>{};
+    final warnings = <String, String>{};
+    final ambiguous = <String>{};
+    final details = <String>[];
+    var photoIndex = 0;
     for (final photo in photos) {
-      lines.add(await recognizer.recognize(Uint8List.fromList(photo)));
+      photoIndex++;
+      final bytes = Uint8List.fromList(photo);
+      final result = recognizer is AppleVisionTextRecognizer
+          ? await (recognizer as AppleVisionTextRecognizer)
+              .recognizePasses(bytes)
+          : FlywheelRecognitionPasses([await recognizer.recognize(bytes)], []);
+      for (final error in result.errors) {
+        details.add('Photo $photoIndex: $error');
+      }
+      var passIndex = 0;
+      for (final pass in result.passes) {
+        passIndex++;
+        details.add('Photo $photoIndex, pass $passIndex:');
+        for (final line in pass) {
+          details.add(
+              '${line.text} (confidence ${line.confidence.toStringAsFixed(2)})');
+        }
+        final parsed = parseFlywheelOcr([pass]);
+        warnings.addAll(parsed.warnings);
+        ambiguous.addAll(parsed.warnings.entries
+            .where((entry) =>
+                entry.value.toLowerCase().contains('ambiguous') ||
+                entry.value.toLowerCase().contains('conflict'))
+            .map((entry) => entry.key));
+        for (final entry in parsed.readings.entries) {
+          candidates.putIfAbsent(entry.key, () => <String>{}).add(entry.value);
+        }
+      }
     }
-    return parseFlywheelOcr(lines);
+    final readings = <String, String>{};
+    for (final entry in candidates.entries) {
+      if (entry.value.length == 1 && !ambiguous.contains(entry.key)) {
+        readings[entry.key] = entry.value.single;
+        warnings.remove(entry.key);
+      } else {
+        warnings[entry.key] = 'Conflicting photo readings';
+      }
+    }
+    details.add('Mapped: $readings');
+    details.add(
+        'Unmatched: ${flywheelReadingFields.where((field) => !readings.containsKey(field)).join(', ')}');
+    details.add('Questionable: $warnings');
+    return FlywheelOcrResult(readings, warnings,
+        diagnostics: details.join('\n'));
   }
 }
