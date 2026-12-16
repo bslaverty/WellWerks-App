@@ -5,9 +5,11 @@ import 'package:flutter/services.dart';
 import 'flywheel_ocr_parser.dart';
 
 class FlywheelRecognitionPasses {
-  const FlywheelRecognitionPasses(this.passes, this.errors);
+  const FlywheelRecognitionPasses(this.passes, this.errors,
+      {this.normalizedDisplays = const []});
   final List<List<FlywheelOcrLine>> passes;
   final List<String> errors;
+  final List<bool> normalizedDisplays;
 }
 
 abstract class FlywheelTextRecognizer {
@@ -35,7 +37,8 @@ class AppleVisionTextRecognizer implements FlywheelTextRecognizer {
         result is List ? [result] : (result as Map)['passes'] as List;
     if (rawPasses.isEmpty) throw StateError('No OCR passes returned');
     final passes = rawPasses
-        .map((pass) => (pass as List).map((item) {
+        .map((pass) =>
+            ((pass is Map ? pass['lines'] : pass) as List).map((item) {
               final line = Map<String, dynamic>.from(item as Map);
               return FlywheelOcrLine(
                 text: line['text'] as String,
@@ -50,7 +53,11 @@ class AppleVisionTextRecognizer implements FlywheelTextRecognizer {
     final errors = result is Map && result['errors'] is List
         ? (result['errors'] as List).map((value) => value.toString()).toList()
         : <String>[];
-    return FlywheelRecognitionPasses(passes, errors);
+    final normalizedDisplays = rawPasses
+        .map((pass) => pass is Map && pass['normalizedDisplay'] == true)
+        .toList();
+    return FlywheelRecognitionPasses(passes, errors,
+        normalizedDisplays: normalizedDisplays);
   }
 }
 
@@ -86,7 +93,9 @@ class FlywheelOnDeviceExtractor {
           details.add(
               '${line.text} (confidence ${line.confidence.toStringAsFixed(2)}, box ${line.left.toStringAsFixed(3)},${line.top.toStringAsFixed(3)},${line.width.toStringAsFixed(3)},${line.height.toStringAsFixed(3)})');
         }
-        final parsed = parseFlywheelOcr([pass]);
+        final parsed = parseFlywheelOcr([pass],
+            normalizedDisplay: passIndex <= result.normalizedDisplays.length &&
+                result.normalizedDisplays[passIndex - 1]);
         details.add(parsed.diagnostics);
         warnings.addAll(parsed.warnings);
         ambiguous.addAll(parsed.warnings.entries

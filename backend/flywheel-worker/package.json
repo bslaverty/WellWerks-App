@@ -1,0 +1,12 @@
+{
+  "name": "wellwerks-flywheel-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "cbor2": "2.4.2",
+    "node-app-attest": "2.2.0"
+  }
+}

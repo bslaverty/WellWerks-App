@@ -1,0 +1,43 @@
+name = "wellwerks-ai"
+main = "src/index.js"
+compatibility_date = "2026-12-15"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+[vars]
+OPENAI_MODEL = "gpt-4o-mini"
+APP_ATTEST_TEAM_ID = "B665R67GRF"
+APP_ATTEST_BUNDLE_ID = "com.bslaverty.wellwerksapp"
+DAILY_REQUEST_LIMIT = "100"
+
+[[durable_objects.bindings]]
+name = "FLYWHEEL_QUOTA"
+class_name = "FlywheelQuota"
+
+[[durable_objects.bindings]]
+name = "FLYWHEEL_ATTEST"
+class_name = "FlywheelAttest"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FlywheelQuota"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["FlywheelAttest"]
+
+[[ratelimits]]
+name = "IP_LIMITER"
+namespace_id = "315001"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "USER_LIMITER"
+namespace_id = "315002"
+simple = { limit = 30, period = 60 }

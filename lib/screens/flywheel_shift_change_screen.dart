@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../models/job_setup.dart';
 import '../services/flywheel_shift_service.dart';
 import '../services/flywheel_on_device_ocr.dart';
+import '../services/flywheel_photo_processor.dart';
 import '../services/flywheel_ocr_parser.dart';
 import '../services/job_storage_service.dart';
 import '../utils/flywheel_shift_calculations.dart';
@@ -20,9 +21,11 @@ class FlywheelShiftChangeScreen extends StatefulWidget {
       {super.key,
       this.pickPhoto,
       this.documentsDirectory,
+      this.cloudExtractor = const FlywheelAttestedCloudExtractor(),
       this.extractor =
           const FlywheelOnDeviceExtractor(AppleVisionTextRecognizer())});
   final FlywheelOnDeviceExtractor extractor;
+  final FlywheelCloudExtractor cloudExtractor;
   final Future<XFile?> Function(ImageSource source)? pickPhoto;
   final Future<Directory> Function()? documentsDirectory;
   @override
@@ -32,6 +35,7 @@ class FlywheelShiftChangeScreen extends StatefulWidget {
 
 class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
   late final FlywheelShiftStorage storage;
+  late final FlywheelPhotoProcessor photoProcessor;
   final jobs = JobStorageService();
   final picker = ImagePicker();
   JobSetup? job;
@@ -52,6 +56,8 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     super.initState();
     storage =
         FlywheelShiftStorage(documentsDirectory: widget.documentsDirectory);
+    photoProcessor =
+        FlywheelPhotoProcessor(widget.cloudExtractor, widget.extractor);
     load();
   }
 
@@ -230,7 +236,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         missing.add('${entry.name}: Current Readings photos missing');
       }
     }
-    if (!widget.extractor.available) {
+    if (!photoProcessor.available) {
       setState(() {
         processingMessages
           ..clear()
@@ -266,11 +272,12 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               }
               images.add(await photo.readAsBytes());
             }
-            final result = await widget.extractor.extract(images);
+            final result = await photoProcessor.extract(images);
             final required = requiredReadingFields(well, current);
-            final filteredWarnings = Map<String, String>.fromEntries(result
-                .warnings.entries
-                .where((entry) => required.contains(entry.key)));
+            final filteredWarnings = Map<String, String>.fromEntries(
+                result.warnings.entries.where((entry) =>
+                    required.contains(entry.key) ||
+                    entry.value == 'AI reading: operator review required'));
             well.applyOcr(FlywheelOcrResult(result.readings, filteredWarnings),
                 isCurrent: current);
             final values = current ? well.current : well.previous;
@@ -622,8 +629,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               (values[name] ?? '').trim().isEmpty &&
               !warnings.containsKey(name)))
             ListTile(title: Text('$name: Missing reading requires review')),
-          for (final warning in warnings.entries
-              .where((entry) => required.contains(entry.key)))
+          for (final warning in warnings.entries.where((entry) =>
+              required.contains(entry.key) ||
+              entry.value == 'AI reading: operator review required'))
             ListTile(title: Text('${warning.key}: ${warning.value}')),
           for (final label in flywheelReadingFields)
             field(label, values,
@@ -758,7 +766,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                             processing || picking ? null : startNewReport,
                         icon: const Icon(Icons.note_add_outlined),
                         label: const Text('Start new report')),
-                    if (!widget.extractor.available)
+                    if (!photoProcessor.available)
                       const Padding(
                           padding: EdgeInsets.symmetric(vertical: 12),
                           child: Text(

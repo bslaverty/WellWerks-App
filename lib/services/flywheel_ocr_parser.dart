@@ -24,7 +24,8 @@ class FlywheelOcrResult {
   final String diagnostics;
 }
 
-FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
+FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos,
+    {bool normalizedDisplay = false}) {
   final candidates = <String, List<String>>{};
   final warnings = <String, String>{};
   final diagnostics = <String>[];
@@ -60,6 +61,86 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos) {
         RegExp(r'\b(?:PIT[\s-]*4103|FLOW\s*LINE)\b', caseSensitive: false),
   };
   for (final lines in photos) {
+    final columns = <String, double>{
+      'sales': .225,
+      'injection': .435,
+      'oil': .655,
+      'water': .875,
+    };
+    final rowPositions = <String, double>{
+      'rate': .665,
+      'today': .705,
+      'yesterday': .745,
+      'total': .785,
+    };
+    double centerX(FlywheelOcrLine line) => line.left + line.width / 2;
+    double centerY(FlywheelOcrLine line) => line.top + line.height / 2;
+    final anchoredColumns = columns.entries
+        .where((column) => lines.any((line) =>
+            line.confidence >= .8 &&
+            meterNames[column.key]!.hasMatch(line.text) &&
+            (centerX(line) - column.value).abs() < .085 &&
+            centerY(line) > .59 &&
+            centerY(line) < .68))
+        .length;
+    final anchoredRows = rowPositions.entries
+        .where((row) => lines.any((line) {
+              final text = line.text;
+              final matches = switch (row.key) {
+                'rate' => rate.hasMatch(text),
+                'today' => todayLabel.hasMatch(text),
+                'yesterday' => yesterdayLabel.hasMatch(text),
+                _ =>
+                  RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(text) &&
+                      !todayLabel.hasMatch(text) &&
+                      !yesterdayLabel.hasMatch(text),
+              };
+              return line.confidence >= .8 &&
+                  matches &&
+                  (centerY(line) - row.value).abs() < .018;
+            }))
+        .length;
+    final calibrated =
+        normalizedDisplay && anchoredColumns >= 2 && anchoredRows >= 2;
+    if (calibrated) {
+      diagnostics.add(
+          'Beijer normalized display: $anchoredColumns meter anchors, $anchoredRows row anchors');
+      void collect(String field, double x, double y, double xTolerance,
+          double yTolerance) {
+        final values = lines
+            .where((line) =>
+                number.hasMatch(line.text.trim()) &&
+                (centerX(line) - x).abs() < xTolerance &&
+                (centerY(line) - y).abs() < yTolerance)
+            .toList();
+        if (values.length == 1 && values.single.confidence >= .8) {
+          final value = number.firstMatch(values.single.text.trim())!.group(1)!;
+          candidates.putIfAbsent(field, () => []).add(value);
+          diagnostics.add(
+              'Candidate $field=$value at ${centerX(values.single)},${centerY(values.single)}');
+        } else if (values.length > 1) {
+          warnings[field] = 'Ambiguous photo readings';
+        } else if (values.isNotEmpty) {
+          warnings[field] = 'Low-confidence photo reading';
+        }
+      }
+
+      collect('Tubing pressure', .205, .255, .055, .022);
+      collect('Casing pressure', .205, .320, .055, .022);
+      collect('Static pressure (flowline)', .205, .385, .055, .022);
+      collect('Sales gas meter', columns['sales']!, rowPositions['total']!,
+          .055, .014);
+      collect('Injection today', columns['injection']!, rowPositions['today']!,
+          .055, .014);
+      collect('Injection yesterday', columns['injection']!,
+          rowPositions['yesterday']!, .055, .014);
+      collect('Injection cumulative', columns['injection']!,
+          rowPositions['total']!, .055, .014);
+      collect('Oil meter', columns['oil']!, rowPositions['total']!, .055, .014);
+      collect(
+          'Water meter', columns['water']!, rowPositions['total']!, .055, .014);
+      continue;
+    }
     final beijerRows = <String, FlywheelOcrLine>{};
     final rowGroups = <String, List<FlywheelOcrLine>>{
       'rate': [],

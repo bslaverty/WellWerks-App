@@ -1,0 +1,107 @@
+# Flywheel AI and App Attest
+
+Status: prepared locally, **not deployed or validated on an iPhone**. The
+Worker no longer requires operator accounts or codes. The existing live Worker
+has not been inspected or secured by these local changes.
+
+## Apple Developer setup
+
+1. In Certificates, Identifiers & Profiles, select the App ID for
+   `com.bslaverty.wellwerksapp`, enable the App Attest capability and save it.
+   Confirm the App ID prefix on that identifier; it is usually the team ID but
+   can differ. The Xcode project specifies team `B665R67GRF`.
+2. Refresh the iOS distribution provisioning profile after enabling the
+   capability. Ensure the signing identity and profile belong to the same team
+   and cover the app ID. Install or synchronize the updated profile with the
+   build service.
+3. `ios/Runner/Runner.entitlements` configures the App Attest environment.
+   Release and Profile use `production` for TestFlight; Debug uses
+   `development`. The Worker accepts only production attestations, so Debug
+   builds fall back to offline OCR. Confirm entitlement and signature in the
+   signed IPA. App Attest requires a supported physical device.
+4. On a Mac with current Xcode and Flutter, build and test a signed TestFlight
+   IPA after deployment is approved. Verify key registration, repeated requests,
+   offline fallback, reinstall, unsupported-device behavior, exhausted quota,
+   and reading review. Production attestation and Cloudflare runtime
+   compatibility have not been tested here.
+
+## Codemagic setup
+
+1. Connect the correct Apple Developer and App Store Connect integrations and
+   configure iOS code signing for `com.bslaverty.wellwerksapp`. Synchronize or
+   upload the refreshed distribution profile and certificate. Confirm the
+   selected workflow uses them.
+2. The existing `ios-testflight` workflow runs `flutter build ipa --release`
+   and publishes to TestFlight. Confirm signing succeeds and inspect the
+   archived app's entitlements, particularly
+   `com.apple.developer.devicecheck.appattest-environment = production`.
+3. Configure an unused TestFlight build number when authorized. This change
+   does not increment a build. No OpenAI key or shared application
+   authentication secret is needed in Codemagic or the Flutter app.
+
+## Cloudflare setup
+
+1. In Workers & Pages, inspect the existing `wellwerks-ai` Worker, account,
+   routes, source, bindings, versions and rollback plan. Secure or disable any
+   existing unauthenticated endpoint independently; these files do not change it.
+2. From this directory use Node 24 or newer and `npm ci`; Wrangler 4.36 or
+   newer is required for rate-limit bindings. Authenticate Wrangler to the
+   correct account or configure appropriately scoped CI credentials. Do not
+   share credentials in chat.
+3. Edit `[vars]` in `wrangler.toml`: set `APP_ATTEST_TEAM_ID` to the actual
+   App ID **prefix** verified in Apple Developer, and `APP_ATTEST_BUNDLE_ID`
+   to `com.bslaverty.wellwerksapp`. These are public identifiers, not secrets.
+   Empty values fail closed. Set `DAILY_REQUEST_LIMIT` to an approved positive
+   integer; the initial global limit is 100 requests per UTC day.
+4. Confirm the `OPENAI_API_KEY` **secret** already exists on this exact Worker
+   and environment. Do not add a plaintext variable of that name: Cloudflare
+   can replace a secret with a variable. Never put the key in the app, source,
+   logs, or chat. `wrangler secret put` immediately creates and deploys a
+   version, so do not run it without authorization.
+5. Confirm the SQLite-backed Durable Object bindings and migration tags do not
+   conflict with the deployed Worker. Confirm rate-limit namespace IDs
+   `315001` and `315002` are unused. Workers Free supports SQLite Durable
+   Objects within its published limits; verify plan limits and pricing.
+   `IP_LIMITER` and `USER_LIMITER` each allow approximately 30 requests per
+   minute per Cloudflare location. Each extraction also needs a challenge;
+   shared carrier IPs can affect multiple testers.
+6. `FLYWHEEL_QUOTA` serializes a global UTC-day reservation before each OpenAI
+   request; unsuccessful upstream requests still consume a reservation. The
+   limit is a request count, not a dollar cap. Model and image-token prices
+   vary, so set provider spending controls and alerts. Cloudflare's rate limits
+   are approximate per location, unlike the global quota.
+7. Once specifically approved, validate this code with a separate staging
+   Worker and secret, deploy using `npx wrangler deploy`, then run signed
+   TestFlight checks. Confirm the hostname is
+   `wellwerks-ai.bslaverty.workers.dev`. Avoid logging image bodies, assertions,
+   attestations, or credentials. AI inference is billable and requires network
+   access. Review privacy, provider retention and operator/customer permission
+   for uploading equipment photographs before enabling it.
+
+## Security and limitations
+
+The app silently generates an App Attest key, registers it using a random
+single-use challenge, and signs each exact request body with another challenge.
+The Worker verifies attestation, app ID, production environment and assertion
+signature, and atomically consumes challenges and advances per-key counters.
+It accepts a present validation category only when it is TestFlight (2); the
+verifier permits attestation objects without that extension and does not
+enforce bundle version or assertion extension policy. Receipt-based fraud
+assessment and revocation checking are not implemented. App Attest establishes
+app-instance integrity, not a tester's identity, and an attacker with access
+to a valid instance may still consume quota. Consider an independent security
+review before production use.
+
+The server tells the model not to guess, but an AI model can still produce
+incorrect or fabricated values. All extracted values require human review.
+Cloud failures, quota limits, unsupported App Attest, and image processing
+errors fall back to Apple Vision on iOS; manual entry remains available. The
+Worker accepts up to three JPEG/PNG/WebP data URLs per reading period, at most
+8 MiB per request. The iOS bridge converts images to JPEG. More than three
+photos or an oversized request falls back to local recognition.
+
+The Worker tests use generated signatures and mocked attestation rather than an
+Apple-issued TestFlight attestation. TestFlight signing, the Apple trust chain,
+Cloudflare deployed runtime, live OpenAI model behavior, and the actual
+equipment photos require real-device staging verification. `store: false` is
+not a blanket guarantee of zero provider retention.

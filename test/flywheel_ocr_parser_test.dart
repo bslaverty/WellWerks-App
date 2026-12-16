@@ -45,6 +45,57 @@ void main() {
     expect(result.warnings, isEmpty);
   });
 
+  test('calibrated Beijer slots tolerate missing labels and values', () {
+    FlywheelOcrLine box(String text, double x, double y,
+            {double confidence = .99}) =>
+        FlywheelOcrLine(
+            text: text,
+            left: x - .015,
+            top: y - .005,
+            width: .03,
+            height: .01,
+            confidence: confidence);
+    final observations = [
+      box('Production Meter', .225, .635),
+      box('Water', .875, .635),
+      box('Flow Rate', .16, .665),
+      box('Tday Total', .16, .705),
+      box('Y-Day Total', .16, .745),
+      box('Total', .16, .785),
+      box('2101 PSI', .205, .255),
+      box('112 PSI', .205, .385),
+      box('90 PSI', .50, .32),
+      box('4250', .225, .785),
+      box('525', .435, .705),
+      box('-11', .435, .745),
+      box('4670', .435, .785),
+      box('152', .655, .785),
+      box('19801', .875, .785),
+    ];
+    final result = parseFlywheelOcr([observations.reversed.toList()],
+        normalizedDisplay: true);
+    expect(result.readings, {
+      'Tubing pressure': '2101',
+      'Static pressure (flowline)': '112',
+      'Sales gas meter': '4250',
+      'Injection today': '525',
+      'Injection yesterday': '-11',
+      'Injection cumulative': '4670',
+      'Oil meter': '152',
+      'Water meter': '19801',
+    });
+    expect(result.readings, isNot(contains('Casing pressure')));
+    final untrusted =
+        parseFlywheelOcr([observations], normalizedDisplay: false);
+    expect(
+        untrusted.diagnostics, isNot(contains('Beijer normalized display:')));
+    final ambiguous = parseFlywheelOcr([
+      [...observations, box('153', .655, .785)]
+    ], normalizedDisplay: true);
+    expect(ambiguous.readings, isNot(contains('Oil meter')));
+    expect(ambiguous.warnings['Oil meter'], contains('Ambiguous'));
+  });
+
   test(
       'out-of-order Beijer observations map meters without shifting missing values',
       () {
@@ -110,6 +161,127 @@ void main() {
     expect(result.readings['Static pressure (flowline)'], '115');
     expect(result.warnings, isNot(contains('Static pressure (flowline)')));
     expect(result.diagnostics, contains('box'));
+  });
+
+  test('four photographed well layouts keep their physical reading positions',
+      () {
+    FlywheelOcrLine box(String text, double x, double y) => FlywheelOcrLine(
+        text: text,
+        left: x - .012,
+        top: y - .005,
+        width: .024,
+        height: .01,
+        confidence: .99);
+    final fixtures = [
+      {
+        'pressure': ['2161', '293', '114'],
+        'meters': ['4582', '4732', '153', '19763'],
+        'today': '558',
+        'offset': -.005
+      },
+      {
+        'pressure': ['2157', '292', '113'],
+        'meters': ['4638', '4785', '156', '19959'],
+        'today': '611',
+        'offset': .002
+      },
+      {
+        'pressure': ['2230', '282', '115'],
+        'meters': ['4051', '47', '38', '17250'],
+        'today': '478',
+        'offset': .004
+      },
+      {
+        'pressure': ['2226', '281', '115'],
+        'meters': ['4105', '46', '38', '17439'],
+        'today': '526',
+        'offset': -.002
+      },
+    ];
+    for (final fixture in fixtures) {
+      final pressure = fixture['pressure']! as List<String>;
+      final meters = fixture['meters']! as List<String>;
+      final offset = fixture['offset']! as double;
+      final result = parseFlywheelOcr([
+        [
+          box('Production Meter', .225, .635),
+          box('Gas Lift Meter', .435, .635),
+          box('Flow Rate', .16, .665 + offset),
+          box('Tday Total', .16, .705 + offset),
+          box('${pressure[0]} PSI', .205, .255 + offset),
+          box('${pressure[1]} PSI', .205, .320 + offset),
+          box('${pressure[2]} PSI', .205, .385 + offset),
+          box('91 PSI', .50, .32),
+          box(meters[0], .225, .785 + offset),
+          box(meters[1], .435, .785 + offset),
+          box(meters[2], .655, .785 + offset),
+          box(meters[3], .875, .785 + offset),
+          box(fixture['today']! as String, .435, .705 + offset),
+        ]
+      ], normalizedDisplay: true);
+      expect(result.readings['Tubing pressure'], pressure[0]);
+      expect(result.readings['Casing pressure'], pressure[1]);
+      expect(result.readings['Static pressure (flowline)'], pressure[2]);
+      expect(result.readings['Sales gas meter'], meters[0]);
+      expect(result.readings['Injection cumulative'], meters[1]);
+      expect(result.readings['Oil meter'], meters[2]);
+      expect(result.readings['Water meter'], meters[3]);
+      expect(result.readings['Injection today'], fixture['today']);
+    }
+  });
+
+  test('corrected Vision passes combine calibrated readings without shifting',
+      () async {
+    const channel = MethodChannel('wellwerks/flywheel_vision');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    Map<String, Object> box(String text, double x, double y) => {
+          'text': text,
+          'left': x - .015,
+          'top': y - .005,
+          'width': .03,
+          'height': .01,
+          'confidence': .99,
+        };
+    final anchors = [
+      box('Production Meter', .225, .635),
+      box('Water', .875, .635),
+      box('Flow Rate', .16, .665),
+      box('Tday Total', .16, .705)
+    ];
+    messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {
+              'passes': [
+                {
+                  'normalizedDisplay': true,
+                  'lines': [
+                    ...anchors,
+                    box('2101 PSI', .205, .255),
+                    box('4250', .225, .785)
+                  ]
+                },
+                {
+                  'normalizedDisplay': true,
+                  'lines': [
+                    ...anchors,
+                    box('112 PSI', .205, .385),
+                    box('19801', .875, .785)
+                  ]
+                },
+              ],
+              'errors': []
+            });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final result =
+        await FlywheelOnDeviceExtractor(_TestVisionRecognizer()).extract([
+      [1]
+    ]);
+    expect(result.readings['Tubing pressure'], '2101');
+    expect(result.readings['Static pressure (flowline)'], '112');
+    expect(result.readings['Sales gas meter'], '4250');
+    expect(result.readings['Water meter'], '19801');
+    expect(result.readings, isNot(contains('Casing pressure')));
   });
 
   test('an unreadable table cell in one pass does not reject another pass',
