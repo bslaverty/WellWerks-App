@@ -6,37 +6,82 @@ import CoreImage
 import DeviceCheck
 import CryptoKit
 
+private struct FlywheelClientError: Error {
+  let code: String
+  let diagnostics: [String: String]
+}
+
 private actor FlywheelAttestedClient {
   private let service = DCAppAttestService.shared
   private let base = "https://wellwerks-ai.bslaverty.workers.dev"
   private let keyName = "wellwerks.flywheel.appAttestKey"
+  private var diagnostics = ["cloudflare": "unknown", "attest": "unknown", "ai": "not attempted"]
+  private var supportsTemperatures = false
+
+  private func failure(_ code: String) -> FlywheelClientError {
+    FlywheelClientError(code: code, diagnostics: diagnostics)
+  }
+
+  private func statusFailure(_ status: Int, data: Data) -> FlywheelClientError {
+    let response = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    switch response?["error"] as? String {
+    case "Daily usage limit reached": return failure("daily_limit")
+    case "Service not configured": return failure("configuration")
+    case "Authentication unavailable": return failure("attestation_unavailable")
+    case "Photo extraction incomplete": return failure("ai_incomplete")
+    case "Invalid extraction response": return failure("invalid_response")
+    default: break
+    }
+    switch status {
+    case 400, 415: return failure("request")
+    case 401: return failure("attestation")
+    case 413: return failure("image")
+    case 429: return failure("rate_limit")
+    case 502: return failure("ai_service")
+    default: return failure("service")
+    }
+  }
 
   private func post(_ path: String, body: Data, headers: [String: String] = [:]) async throws -> (Data, Int) {
     guard let url = URL(string: base + path) else { throw URLError(.badURL) }
-    var request = URLRequest(url: url, timeoutInterval: 60)
+    var request = URLRequest(url: url, timeoutInterval: 90)
     request.httpMethod = "POST"
     request.httpBody = body
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
     let (data, response) = try await URLSession.shared.data(for: request)
     guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+    if http.value(forHTTPHeaderField: "X-Flywheel-Worker") == "yes" {
+      diagnostics["cloudflare"] = "yes"
+      if http.value(forHTTPHeaderField: "X-Flywheel-Temperatures") == "yes" {
+        supportsTemperatures = true
+      }
+      for (header, key) in [("X-Flywheel-Attest", "attest"), ("X-Flywheel-AI", "ai")] {
+        if let value = http.value(forHTTPHeaderField: header),
+           ["yes", "no", "unknown", "not attempted"].contains(value) {
+          diagnostics[key] = value
+        }
+      }
+    }
     return (data, http.statusCode)
   }
 
   private func challenge(_ key: String, purpose: String) async throws -> String {
     let body = try JSONSerialization.data(withJSONObject: ["keyId": key, "purpose": purpose])
     let (data, status) = try await post("/v1/app-attest/challenge", body: body)
-    guard status == 200,
-          let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let value = json["challenge"] as? String else {
+    guard status == 200 else {
       if status == 401 { UserDefaults.standard.removeObject(forKey: keyName) }
-      throw URLError(.userAuthenticationRequired)
+      throw statusFailure(status, data: data)
+    }
+    guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let value = json["challenge"] as? String else {
+      throw failure("invalid_response")
     }
     return value
   }
 
   private func registeredKey() async throws -> String {
-    guard service.isSupported else { throw URLError(.unsupportedURL) }
+    guard service.isSupported else { throw failure("unsupported") }
     if let key = UserDefaults.standard.string(forKey: keyName) { return key }
     let key = try await service.generateKey()
     let nonce = try await challenge(key, purpose: "register")
@@ -45,17 +90,36 @@ private actor FlywheelAttestedClient {
     let body = try JSONSerialization.data(withJSONObject: [
       "keyId": key, "challenge": nonce, "attestation": attestation.base64EncodedString()
     ])
-    let (_, status) = try await post("/v1/app-attest/register", body: body)
-    guard status == 204 else { throw URLError(.userAuthenticationRequired) }
+    let (data, status) = try await post("/v1/app-attest/register", body: body)
+    guard status == 204 else { throw statusFailure(status, data: data) }
     UserDefaults.standard.set(key, forKey: keyName)
     return key
   }
 
   func extract(_ photos: [Data]) async throws -> [String: Any] {
-    guard (1...3).contains(photos.count) else { throw URLError(.dataLengthExceedsMaximum) }
+    diagnostics = ["cloudflare": "unknown", "attest": "unknown", "ai": "not attempted"]
+    supportsTemperatures = false
+    do {
+      return try await performExtraction(photos)
+    } catch let error as FlywheelClientError {
+      throw error
+    } catch let error as URLError {
+      switch error.code {
+      case .notConnectedToInternet, .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed:
+        throw failure("network")
+      default:
+        throw failure("service")
+      }
+    } catch {
+      throw failure("attestation")
+    }
+  }
+
+  private func performExtraction(_ photos: [Data]) async throws -> [String: Any] {
+    guard (1...3).contains(photos.count) else { throw failure("image") }
     let images = try photos.map { data -> String in
       guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else {
-        throw URLError(.cannotDecodeContentData)
+        throw failure("image")
       }
       let scale = min(1.0, 2048.0 / max(image.size.width, image.size.height))
       let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
@@ -64,13 +128,15 @@ private actor FlywheelAttestedClient {
       let normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
         image.draw(in: CGRect(origin: .zero, size: size))
       }
-      guard let jpeg = normalized.jpegData(compressionQuality: 0.8) else { throw URLError(.cannotDecodeContentData) }
+      guard let jpeg = normalized.jpegData(compressionQuality: 0.8) else { throw failure("image") }
       return "data:image/jpeg;base64," + jpeg.base64EncodedString()
     }
-    let body = try JSONSerialization.data(withJSONObject: ["photos": images])
-    guard body.count <= 8 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
     let key = try await registeredKey()
     let nonce = try await challenge(key, purpose: "extract")
+    var payload: [String: Any] = ["photos": images]
+    if supportsTemperatures { payload["includeTemperatures"] = true }
+    let body = try JSONSerialization.data(withJSONObject: payload)
+    guard body.count <= 8 * 1024 * 1024 else { throw failure("image") }
     var signed = Data("wellwerks-flywheel-extract-v1\n\(nonce)\n".utf8)
     signed.append(body)
     let assertion = try await service.generateAssertion(key, clientDataHash: Data(SHA256.hash(data: signed)))
@@ -78,10 +144,14 @@ private actor FlywheelAttestedClient {
       "X-App-Attest-Key": key, "X-App-Attest-Challenge": nonce,
       "X-App-Attest-Assertion": assertion.base64EncodedString()
     ])
-    guard status == 200, let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    guard status == 200 else {
       if status == 401 { UserDefaults.standard.removeObject(forKey: keyName) }
-      throw URLError(.badServerResponse)
+      throw statusFailure(status, data: data)
     }
+    guard var result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      throw failure("invalid_response")
+    }
+    result["diagnostics"] = diagnostics
     return result
   }
 }
@@ -109,8 +179,10 @@ private actor FlywheelAttestedClient {
         do {
           let output = try await client.extract(photos.map { $0.data })
           await MainActor.run { result(output) }
+        } catch let error as FlywheelClientError {
+          await MainActor.run { result(FlutterError(code: error.code, message: "AI photo processing failed", details: error.diagnostics)) }
         } catch {
-          await MainActor.run { result(FlutterError(code: "cloud_unavailable", message: "AI photo processing unavailable", details: nil)) }
+          await MainActor.run { result(FlutterError(code: "service", message: "AI photo processing failed", details: nil)) }
         }
       }
     }

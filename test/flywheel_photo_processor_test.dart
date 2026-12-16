@@ -66,9 +66,9 @@ void main() {
         cloud.extract([
           [1]
         ]),
-        throwsFormatException);
+        throwsA(isA<FlywheelProcessingException>()));
   });
-  test('uses cloud first and falls back to local OCR on failure', () async {
+  test('selection is explicit and AI failures never invoke OCR', () async {
     final recognizer = FakeRecognizer();
     final cloud = FakeCloud();
     final online =
@@ -76,16 +76,50 @@ void main() {
     expect(
         (await online.extract([
           [1]
-        ]))
+        ], FlywheelProcessingMethod.ai))
             .readings['Water meter'],
         '123');
     expect(recognizer.calls, 0);
     final offline = FlywheelPhotoProcessor(
         FakeCloud(fail: true), FlywheelOnDeviceExtractor(recognizer));
+    await expectLater(
+        offline.extract([
+          [1]
+        ], FlywheelProcessingMethod.ai),
+        throwsStateError);
+    expect(recognizer.calls, 0);
     final result = await offline.extract([
       [1]
-    ]);
+    ], FlywheelProcessingMethod.ocr);
     expect(result.readings['Static pressure (flowline)'], '115');
-    expect(result.diagnostics, contains('used on-device OCR'));
+    expect(recognizer.calls, 1);
+  });
+  test('native errors are sanitized and retain safe stage diagnostics',
+      () async {
+    const channel = MethodChannel('wellwerks/flywheel_attest');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async {
+      throw PlatformException(
+          code: 'rate_limit',
+          message: 'sensitive server message',
+          details: {
+            'cloudflare': 'yes',
+            'attest': 'yes',
+            'ai': 'not attempted'
+          });
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    try {
+      await const FlywheelAttestedCloudExtractor().extract([
+        [1]
+      ]);
+      fail('Expected a processing error');
+    } on FlywheelProcessingException catch (error) {
+      expect(error.reason, contains('limit'));
+      expect(error.reason, isNot(contains('sensitive')));
+      expect(error.diagnostics, contains('Cloudflare: yes'));
+      expect(error.diagnostics, contains('App Attest: yes'));
+    }
   });
 }

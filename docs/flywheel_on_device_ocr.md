@@ -1,9 +1,12 @@
 # Flywheel on-device photo recognition
 
-The Flywheel Shift Change screen uses Apple's Vision text recognition locally on
-iOS. It does not require network access, an API key, an operator account or a
-server. Existing manual fields and manually corrected readings are not replaced
-by OCR. The operator must review all readings and enter missing values.
+Select OCR above Process Photos to use Apple's Vision text recognition locally
+on iOS. OCR does not require network access, an API key, an operator account or
+a server, and does not contact Cloudflare. AI is the default selection; the
+last choice is remembered. AI failures do not fall back automatically.
+Saved photos can be processed again with either method. Existing manual fields
+and manually corrected readings are not replaced. The operator must review all
+readings and enter missing values.
 
 The parser uses recognized text, confidence and normalized bounding boxes. It
 only accepts explicit pressure and meter labels and unambiguous numeric values

@@ -4,7 +4,16 @@ import 'package:flutter/services.dart';
 
 import 'flywheel_ocr_parser.dart';
 import 'flywheel_on_device_ocr.dart';
-import 'flywheel_shift_service.dart' show flywheelReadingFields;
+import 'flywheel_shift_service.dart'
+    show flywheelReadingFields, flywheelTemperatureFields;
+
+enum FlywheelProcessingMethod { ai, ocr }
+
+class FlywheelProcessingException implements Exception {
+  const FlywheelProcessingException(this.reason, {this.diagnostics = ''});
+  final String reason;
+  final String diagnostics;
+}
 
 abstract class FlywheelCloudExtractor {
   bool get available;
@@ -20,18 +29,52 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
 
   @override
   Future<FlywheelOcrResult> extract(List<List<int>> photos) async {
-    final response = await _channel.invokeMapMethod<String, dynamic>(
-        'extract', {'photos': photos.map(Uint8List.fromList).toList()});
+    Map<String, dynamic>? response;
+    try {
+      response = await _channel.invokeMapMethod<String, dynamic>(
+          'extract', {'photos': photos.map(Uint8List.fromList).toList()});
+    } on PlatformException catch (error) {
+      const reasons = {
+        'unsupported': 'App Attest is not supported on this device.',
+        'network': 'Network connection to Cloudflare failed.',
+        'attestation': 'App Attest authentication failed.',
+        'rate_limit': 'The service request limit was reached.',
+        'daily_limit': 'The daily AI usage limit was reached.',
+        'configuration': 'The Cloudflare service is not configured.',
+        'attestation_unavailable': 'The App Attest service is unavailable.',
+        'ai_incomplete': 'The AI service did not complete the extraction.',
+        'service': 'Cloudflare or the AI service is unavailable.',
+        'ai_service': 'The AI service could not complete the extraction.',
+        'request': 'Cloudflare rejected the photo request.',
+        'image': 'Photos could not be prepared, or exceed the AI limits.',
+        'invalid_response': 'The AI service returned an invalid response.',
+      };
+      final details = error.details;
+      final diagnostic = details is Map
+          ? _diagnostics(details)
+          : 'Cloudflare: unknown; App Attest: unknown; AI service: unknown';
+      throw FlywheelProcessingException(
+          reasons[error.code] ?? 'AI processing is unavailable.',
+          diagnostics: diagnostic);
+    } on MissingPluginException {
+      throw const FlywheelProcessingException(
+          'The iOS AI processing bridge is unavailable.');
+    }
     if (response == null || response['readings'] is! Map) {
-      throw const FormatException('Invalid cloud extraction response');
+      throw FlywheelProcessingException(
+          'The AI service returned an invalid response.',
+          diagnostics: _diagnostics(response?['diagnostics']));
     }
     final readings = <String, String>{};
     for (final entry in (response['readings'] as Map).entries) {
       if (entry.key is! String ||
-          !flywheelReadingFields.contains(entry.key) ||
+          !(flywheelReadingFields.contains(entry.key) ||
+              flywheelTemperatureFields.contains(entry.key)) ||
           entry.value is! String ||
           !RegExp(r'^-?\d+(?:\.\d+)?$').hasMatch(entry.value as String)) {
-        throw const FormatException('Invalid cloud reading');
+        throw FlywheelProcessingException(
+            'The AI service returned an invalid response.',
+            diagnostics: _diagnostics(response['diagnostics']));
       }
       readings[entry.key as String] = entry.value as String;
     }
@@ -41,7 +84,20 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
           for (final field in readings.keys)
             field: 'AI reading: operator review required'
         },
-        diagnostics: 'Cloud AI candidates: $readings');
+        diagnostics: _diagnostics(response['diagnostics']));
+  }
+
+  static String _diagnostics(dynamic value) {
+    String status(String key) {
+      final raw = value is Map ? value[key] : null;
+      return const {'yes', 'no', 'unknown', 'not attempted'}.contains(raw)
+          ? raw as String
+          : 'unknown';
+    }
+
+    return 'Cloudflare: ${status('cloudflare')}; '
+        'App Attest: ${status('attest')}; '
+        'AI service: ${status('ai')}';
   }
 }
 
@@ -50,20 +106,20 @@ class FlywheelPhotoProcessor {
   final FlywheelCloudExtractor cloud;
   final FlywheelOnDeviceExtractor offline;
 
-  bool get available => cloud.available || offline.available;
+  bool available(FlywheelProcessingMethod method) =>
+      method == FlywheelProcessingMethod.ai
+          ? cloud.available
+          : offline.available;
 
-  Future<FlywheelOcrResult> extract(List<List<int>> photos) async {
-    if (cloud.available) {
-      try {
-        return await cloud.extract(photos);
-      } catch (_) {
-        if (!offline.available) rethrow;
-        final result = await offline.extract(photos);
-        return FlywheelOcrResult(result.readings, result.warnings,
-            diagnostics:
-                'Cloud AI unavailable; used on-device OCR.\n${result.diagnostics}');
-      }
+  Future<FlywheelOcrResult> extract(
+      List<List<int>> photos, FlywheelProcessingMethod method) async {
+    if (!available(method)) {
+      throw FlywheelProcessingException(method == FlywheelProcessingMethod.ai
+          ? 'AI processing is unavailable on this device.'
+          : 'On-device OCR is unavailable on this device.');
     }
-    return offline.extract(photos);
+    return method == FlywheelProcessingMethod.ai
+        ? cloud.extract(photos)
+        : offline.extract(photos);
   }
 }

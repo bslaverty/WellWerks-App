@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/job_setup.dart';
 import '../services/flywheel_shift_service.dart';
@@ -43,6 +44,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
   bool loading = true;
   bool processing = false;
   bool picking = false;
+  FlywheelProcessingMethod method = FlywheelProcessingMethod.ai;
+  static const methodPreference = 'flywheel_photo_processing_method';
+  bool aiFailed = false;
   String? processingStatus;
   final List<String> processingMessages = [];
   final List<String> ocrDiagnostics = [];
@@ -65,21 +69,41 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     final active = await jobs.loadActiveJob();
     final loaded =
         active == null ? FlywheelShiftDraft() : await storage.load(active.id);
+    final preferences = await SharedPreferences.getInstance();
     if (!mounted) return;
     setState(() {
       job = active;
       draft = loaded;
+      method = preferences.getString(methodPreference) == 'ocr'
+          ? FlywheelProcessingMethod.ocr
+          : FlywheelProcessingMethod.ai;
       draft.referenceTime ??= DateTime.now();
       loading = false;
     });
     save();
   }
 
+  Future<void> selectMethod(FlywheelProcessingMethod selected) async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      if (!await preferences.setString(methodPreference, selected.name)) {
+        throw StateError('Preference could not be saved');
+      }
+      if (mounted) setState(() => method = selected);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Could not save processing selection. Try again.')));
+      }
+    }
+  }
+
   void save() {
     final id = job?.id;
     if (id == null) return;
     final snapshot = FlywheelShiftDraft.fromJson(draft.toJson());
-    pendingSave = pendingSave.then((_) => storage.save(id, snapshot));
+    pendingSave = pendingSave.then((_) => storage.save(id, snapshot),
+        onError: (Object _, StackTrace __) => storage.save(id, snapshot));
   }
 
   Future<void> chooseReportHour() async {
@@ -236,17 +260,30 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         missing.add('${entry.name}: Current Readings photos missing');
       }
     }
-    if (!photoProcessor.available) {
+    if (!photoProcessor.available(method)) {
       setState(() {
+        aiFailed = method == FlywheelProcessingMethod.ai;
+        ocrDiagnostics
+          ..clear()
+          ..add('Cloudflare: not attempted; App Attest: not attempted; '
+              'AI service: not attempted; Result method: none');
         processingMessages
           ..clear()
           ..addAll(missing)
-          ..add('Photo processing is unavailable. Enter readings manually.');
+          ..add(method == FlywheelProcessingMethod.ai
+              ? 'AI processing failed: AI processing is unavailable on this device.'
+              : 'OCR processing failed: On-device OCR is unavailable on this device.');
       });
       return;
     }
+    final selected = method;
+    final methodName = selected == FlywheelProcessingMethod.ai ? 'AI' : 'OCR';
+    var succeeded = 0;
+    var failed = false;
     setState(() {
       processing = true;
+      aiFailed = false;
+      processingStatus = 'Processing with $methodName...';
       ocrDiagnostics.clear();
       ocrDiagnostics.addAll(missing);
       processingMessages
@@ -261,7 +298,6 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
           if (paths.isEmpty) continue;
           final label =
               '${entry.name}: ${current ? 'Current' : 'Previous'} Readings';
-          if (mounted) setState(() => processingStatus = 'Processing $label');
           try {
             final images = <List<int>>[];
             for (final path in paths) {
@@ -272,45 +308,88 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               }
               images.add(await photo.readAsBytes());
             }
-            final result = await photoProcessor.extract(images);
+            final result = await photoProcessor.extract(images, selected);
             final required = requiredReadingFields(well, current);
             final filteredWarnings = Map<String, String>.fromEntries(
                 result.warnings.entries.where((entry) =>
-                    required.contains(entry.key) ||
-                    entry.value == 'AI reading: operator review required'));
+                    (current ||
+                        !flywheelTemperatureFields.contains(entry.key)) &&
+                    (required.contains(entry.key) ||
+                        entry.value ==
+                            'AI reading: operator review required')));
             well.applyOcr(FlywheelOcrResult(result.readings, filteredWarnings),
                 isCurrent: current);
             final values = current ? well.current : well.previous;
             final missingFields = required
                 .where((field) => (values[field] ?? '').trim().isEmpty)
                 .toList();
-            ocrDiagnostics.add(
-                '$label\n${result.diagnostics}\nRequired populated: ${required.length - missingFields.length}/${required.length}\nUnmatched required: ${missingFields.join(', ')}');
+            succeeded++;
+            ocrDiagnostics.add('$label\n'
+                '${selected == FlywheelProcessingMethod.ai ? result.diagnostics : 'Cloudflare: not attempted; App Attest: not attempted; AI service: not attempted'}\n'
+                'Result method: $methodName\n'
+                'Required populated: ${required.length - missingFields.length}/${required.length}');
             if (mounted && filteredWarnings.isNotEmpty) {
               setState(() => processingMessages.add(
                   '$label: ${filteredWarnings.length} reading(s) need review'));
             }
-          } on FileSystemException catch (error) {
-            ocrDiagnostics.add('$label\nProcessing error: $error');
+            if (mounted &&
+                selected == FlywheelProcessingMethod.ai &&
+                flywheelReadingFields
+                    .any((field) => !result.readings.containsKey(field))) {
+              setState(() => processingMessages.add(
+                  '$label: Missing or unreadable AI readings require manual review.'));
+            }
+          } on FileSystemException {
+            failed = true;
+            ocrDiagnostics.add('$label\n'
+                'Cloudflare: not attempted; App Attest: not attempted; '
+                'AI service: not attempted; Result method: none; photo unavailable.');
             if (mounted) {
               setState(() => processingMessages.add(
-                  '$label: Photo unavailable. Please remove or replace it.'));
+                  '$label: $methodName processing failed: Photo unavailable. Please remove or replace it.'));
             }
           } catch (error) {
-            ocrDiagnostics.add('$label\nProcessing error: $error');
+            failed = true;
+            final reason = error is FlywheelProcessingException
+                ? error.reason
+                : error is FormatException &&
+                        selected == FlywheelProcessingMethod.ai
+                    ? 'The AI service returned an invalid response.'
+                    : 'Photo processing could not be completed.';
+            ocrDiagnostics.add('$label\n'
+                '${error is FlywheelProcessingException && error.diagnostics.isNotEmpty ? error.diagnostics : 'Cloudflare: unknown; App Attest: unknown; AI service: unknown'}\n'
+                'Result method: none');
             if (mounted) {
-              setState(() => processingMessages.add(
-                  '$label: Photo processing failed. Enter readings manually.'));
+              setState(() => processingMessages
+                  .add('$label: $methodName processing failed: $reason'));
             }
           }
         }
       }
       save();
+      try {
+        await pendingSave;
+      } catch (_) {
+        failed = true;
+        if (mounted) {
+          setState(() => processingMessages.add(
+              'Could not save processed readings. Keep this screen open and try again.'));
+        }
+      }
       if (mounted) {
-        setState(() => processingMessages
-            .add('Processing complete. Review all readings.'));
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Review all extracted readings before copying.')));
+        setState(() {
+          aiFailed = failed && selected == FlywheelProcessingMethod.ai;
+          if (!failed && succeeded > 0) {
+            processingMessages.add('$methodName processing successful.');
+          } else if (failed && succeeded > 0) {
+            processingMessages.add(
+                '$methodName processing partially completed. Review the errors.');
+          }
+        });
+        if (succeeded > 0) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+              content: Text('Review all extracted readings before copying.')));
+        }
       }
     } finally {
       if (mounted) {
@@ -696,7 +775,14 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                 childrenPadding: const EdgeInsets.all(12),
                 children: [
                   for (final label in flywheelManualFields) ...[
-                    field(label, well.manual),
+                    field(label, well.manual,
+                        numeric: flywheelTemperatureFields.contains(label),
+                        extracted: flywheelTemperatureFields.contains(label)
+                            ? well.manualExtracted
+                            : null,
+                        warnings: flywheelTemperatureFields.contains(label)
+                            ? well.currentWarnings
+                            : null),
                     if (label == 'Sand Produced')
                       dropdown(
                           'Sand unit',
@@ -766,11 +852,28 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                             processing || picking ? null : startNewReport,
                         icon: const Icon(Icons.note_add_outlined),
                         label: const Text('Start new report')),
-                    if (!photoProcessor.available)
+                    if (!widget.extractor.available)
                       const Padding(
                           padding: EdgeInsets.symmetric(vertical: 12),
                           child: Text(
                               'On-device photo recognition is unavailable on this device. Manual entry is available.')),
+                    const Text('Photo processing method',
+                        style: TextStyle(fontWeight: FontWeight.bold)),
+                    SegmentedButton<FlywheelProcessingMethod>(
+                      segments: const [
+                        ButtonSegment(
+                            value: FlywheelProcessingMethod.ai,
+                            label: Text('AI')),
+                        ButtonSegment(
+                            value: FlywheelProcessingMethod.ocr,
+                            label: Text('OCR')),
+                      ],
+                      selected: {method},
+                      onSelectionChanged: processing || picking
+                          ? null
+                          : (selection) => selectMethod(selection.first),
+                    ),
+                    const SizedBox(height: 12),
                     SizedBox(
                         width: double.infinity,
                         child: FilledButton.icon(
@@ -789,8 +892,36 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                       Padding(
                           padding: const EdgeInsets.symmetric(vertical: 4),
                           child: Text(message)),
+                    if (aiFailed)
+                      Wrap(spacing: 8, children: [
+                        OutlinedButton(
+                            onPressed: processing
+                                ? null
+                                : () async {
+                                    await selectMethod(
+                                        FlywheelProcessingMethod.ai);
+                                    if (mounted &&
+                                        method == FlywheelProcessingMethod.ai) {
+                                      await processPhotos();
+                                    }
+                                  },
+                            child: const Text('Retry with AI')),
+                        OutlinedButton(
+                            onPressed: processing
+                                ? null
+                                : () async {
+                                    await selectMethod(
+                                        FlywheelProcessingMethod.ocr);
+                                    if (mounted &&
+                                        method ==
+                                            FlywheelProcessingMethod.ocr) {
+                                      await processPhotos();
+                                    }
+                                  },
+                            child: const Text('Use OCR')),
+                      ]),
                     ExpansionTile(
-                      title: const Text('OCR Diagnostics'),
+                      title: const Text('Processing Diagnostics'),
                       children: [
                         SelectableText(ocrDiagnostics.isEmpty
                             ? 'No photos processed yet.'
@@ -805,7 +936,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                                     ScaffoldMessenger.of(context).showSnackBar(
                                         const SnackBar(
                                             content: Text(
-                                                'OCR diagnostics copied')));
+                                                'Processing diagnostics copied')));
                                   }
                                 },
                           icon: const Icon(Icons.copy),

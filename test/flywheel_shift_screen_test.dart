@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -11,9 +12,12 @@ import 'package:wellwerks/screens/flywheel_shift_change_screen.dart';
 import 'package:wellwerks/services/flywheel_shift_service.dart';
 import 'package:wellwerks/services/flywheel_on_device_ocr.dart';
 import 'package:wellwerks/services/flywheel_ocr_parser.dart';
+import 'package:wellwerks/services/flywheel_photo_processor.dart';
 import 'package:wellwerks/services/job_storage_service.dart';
 
 class _FakeRecognizer implements FlywheelTextRecognizer {
+  _FakeRecognizer({this.gate});
+  final Future<void>? gate;
   int calls = 0;
   @override
   bool get available => true;
@@ -21,6 +25,7 @@ class _FakeRecognizer implements FlywheelTextRecognizer {
   @override
   Future<List<FlywheelOcrLine>> recognize(Uint8List photo) async {
     calls++;
+    await gate;
     return [
       const FlywheelOcrLine(
           text: 'Flowline 125.5',
@@ -30,6 +35,28 @@ class _FakeRecognizer implements FlywheelTextRecognizer {
           height: 0.1,
           confidence: 0.99),
     ];
+  }
+}
+
+class _FailingCloud implements FlywheelCloudExtractor {
+  _FailingCloud({this.gate});
+  final Future<void>? gate;
+  bool fail = true;
+  int calls = 0;
+  @override
+  bool get available => true;
+  @override
+  Future<FlywheelOcrResult> extract(List<List<int>> photos) async {
+    calls++;
+    await gate;
+    if (fail) {
+      throw const FlywheelProcessingException(
+          'The service request limit was reached.',
+          diagnostics:
+              'Cloudflare: yes; App Attest: yes; AI service: not attempted');
+    }
+    return const FlywheelOcrResult({'Oil meter': '45.5'},
+        {'Oil meter': 'AI reading: operator review required'});
   }
 }
 
@@ -63,6 +90,7 @@ void main() {
     expect(find.text('2 wells'), findsOneWidget);
     expect(find.textContaining('On-device photo recognition is unavailable'),
         findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Alpha'), 250);
     expect(find.text('Alpha'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('Beta'), 300);
     expect(find.text('Beta'), findsOneWidget);
@@ -87,6 +115,7 @@ void main() {
     await tester
         .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Legacy Alpha'), 250);
     expect(find.text('Legacy Alpha'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('Legacy Beta'), 300);
     expect(find.text('Legacy Beta'), findsOneWidget);
@@ -145,6 +174,20 @@ void main() {
       return XFile.fromData(Uint8List.fromList([1, 2, 3]), name: 'photo.jpg');
     }
 
+    Future<void> tapAndWaitForPhoto(
+        Finder button, bool Function(FlywheelShiftDraft) saved) async {
+      await tester.runAsync(() async {
+        await tester.tap(button);
+        for (var i = 0; i < 200; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (saved(await FlywheelShiftStorage().load('photo-job'))) return;
+        }
+        fail('Timed out waiting for the selected photo to be saved');
+      });
+      await tester.pumpAndSettle();
+    }
+
     await tester.pumpWidget(MaterialApp(
         home: FlywheelShiftChangeScreen(
       pickPhoto: pick,
@@ -159,27 +202,18 @@ void main() {
         findsOneWidget);
     await tester.ensureVisible(alphaCamera);
     await tester.pumpAndSettle();
-    await tester.runAsync(() async {
-      await tester.tap(alphaCamera);
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-    });
-    await tester.pumpAndSettle();
+    await tapAndWaitForPhoto(alphaCamera,
+        (draft) => draft.forWell('alpha-id').previousPhotos.isNotEmpty);
     await tester.ensureVisible(alphaLibrary);
     await tester.pumpAndSettle();
-    await tester.runAsync(() async {
-      await tester.tap(alphaLibrary);
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-    });
-    await tester.pumpAndSettle();
+    await tapAndWaitForPhoto(alphaLibrary,
+        (draft) => draft.forWell('alpha-id').currentPhotos.isNotEmpty);
     final betaCamera = find.byKey(const ValueKey('beta-id-current-camera'));
     await tester.scrollUntilVisible(betaCamera, 300);
     await tester.ensureVisible(betaCamera);
     await tester.pumpAndSettle();
-    await tester.runAsync(() async {
-      await tester.tap(betaCamera);
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-    });
-    await tester.pumpAndSettle();
+    await tapAndWaitForPhoto(betaCamera,
+        (draft) => draft.forWell('beta-id').currentPhotos.isNotEmpty);
     final saved = await FlywheelShiftStorage().load('photo-job');
     expect(saved.forWell('alpha-id').previousPhotos, hasLength(1));
     expect(saved.forWell('alpha-id').currentPhotos, hasLength(1));
@@ -190,9 +224,22 @@ void main() {
     await tester.scrollUntilVisible(find.text('Process Photos'), -300);
     await tester.ensureVisible(find.text('Process Photos'));
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('OCR'), -150);
+    await tester.tap(find.text('OCR'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Process Photos'));
     await tester.runAsync(() async {
       await tester.tap(find.text('Process Photos'));
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      for (var i = 0; i < 200; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+        final draft = await FlywheelShiftStorage().load('photo-job');
+        if (draft.forWell('beta-id').current['Static pressure (flowline)'] ==
+            '125.5') {
+          return;
+        }
+      }
+      fail('Timed out waiting for processed readings to be saved');
     });
     await tester.pumpAndSettle();
     final processed = await FlywheelShiftStorage().load('photo-job');
@@ -203,13 +250,14 @@ void main() {
         '125.5');
     expect(processed.forWell('beta-id').current['Static pressure (flowline)'],
         '125.5');
-    await tester.ensureVisible(find.text('OCR Diagnostics'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('OCR Diagnostics'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Flowline 125.5 (confidence 0.99,'),
-        findsOneWidget);
-    expect(find.textContaining('Unmatched required:'), findsOneWidget);
+    expect(find.text('OCR processing successful.'), findsOneWidget);
+    await tester.ensureVisible(find.text('Processing Diagnostics'));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('Processing Diagnostics'));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.textContaining('Result method: OCR'), findsOneWidget);
+    expect(
+        find.textContaining('Flowline 125.5 (confidence 0.99,'), findsNothing);
     String? copied;
     tester.binding.defaultBinaryMessenger
         .setMockMethodCallHandler(SystemChannels.platform, (call) async {
@@ -225,7 +273,8 @@ void main() {
     await tester.tap(find.text('Copy Diagnostics'));
     await tester.pump();
     expect(copied, contains('Alpha: Previous Readings'));
-    expect(copied, contains('Mapped:'));
+    expect(copied, contains('Result method: OCR'));
+    expect(copied, isNot(contains('125.5')));
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
     tester.binding.imageCache.clear();
@@ -233,6 +282,163 @@ void main() {
     await tester.runAsync(() async {
       await Future<void>.delayed(const Duration(milliseconds: 200));
     });
+  });
+
+  testWidgets('AI failure offers OCR and persists selection across reopening',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final directory = Directory.systemTemp.createTempSync('flywheel-method-');
+    addTearDown(() async {
+      try {
+        await directory.delete(recursive: true);
+      } on FileSystemException {
+        if (!Platform.isWindows) rethrow;
+      }
+    });
+    final photoDirectory =
+        Directory('${directory.path}${Platform.pathSeparator}flywheel_photos');
+    photoDirectory.createSync();
+    final photo =
+        File('${photoDirectory.path}${Platform.pathSeparator}123.jpg');
+    photo.writeAsBytesSync([1, 2, 3]);
+    await JobStorageService().saveActiveJob(JobSetup(
+        id: 'method-job',
+        wellEntries: const [JobSetupWell(id: 'well-id', name: 'Alpha')]));
+    final draft = FlywheelShiftDraft();
+    final well = draft.forWell('well-id');
+    well.previousPhotos.add(photo.path);
+    well.currentPhotos.add(photo.path);
+    well.current['Water meter'] = '-12.5';
+    well.manual['Choke'] = '32';
+    await FlywheelShiftStorage(documentsDirectory: () async => directory)
+        .save('method-job', draft);
+    final aiGate = Completer<void>();
+    final ocrGate = Completer<void>();
+    final cloud = _FailingCloud(gate: aiGate.future);
+    final recognizer = _FakeRecognizer(gate: ocrGate.future);
+    Widget screen() => MaterialApp(
+        home: FlywheelShiftChangeScreen(
+            documentsDirectory: () async => directory,
+            cloudExtractor: cloud,
+            extractor: FlywheelOnDeviceExtractor(recognizer)));
+    await tester.pumpWidget(screen());
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<SegmentedButton<FlywheelProcessingMethod>>(
+                find.byType(SegmentedButton<FlywheelProcessingMethod>))
+            .selected,
+        {FlywheelProcessingMethod.ai});
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Process Photos'));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    });
+    await tester.pump();
+    expect(find.text('Processing with AI...'), findsOneWidget);
+    aiGate.complete();
+    await tester.pump();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(cloud.calls, 2);
+    expect(recognizer.calls, 0);
+    expect(
+        find.textContaining('AI processing failed: The service request limit'),
+        findsWidgets);
+    await tester.scrollUntilVisible(find.text('Retry with AI'), 150);
+    expect(find.text('Retry with AI'), findsOneWidget);
+    await tester.ensureVisible(find.text('Use OCR'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Use OCR'));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    });
+    await tester.pump();
+    await tester.scrollUntilVisible(find.text('Processing with OCR...'), -150);
+    expect(find.text('Processing with OCR...'), findsOneWidget);
+    ocrGate.complete();
+    await tester.pump();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(recognizer.calls, 2);
+    expect(find.text('OCR processing successful.'), findsOneWidget);
+    final saved =
+        (await FlywheelShiftStorage(documentsDirectory: () async => directory)
+                .load('method-job'))
+            .forWell('well-id');
+    expect(saved.current['Water meter'], '-12.5');
+    expect(saved.manual['Choke'], '32');
+    expect(saved.previousPhotos, ['flywheel_photos/123.jpg']);
+    expect(saved.currentPhotos, ['flywheel_photos/123.jpg']);
+    expect(saved.current['Static pressure (flowline)'], '125.5');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(screen());
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<SegmentedButton<FlywheelProcessingMethod>>(
+                find.byType(SegmentedButton<FlywheelProcessingMethod>))
+            .selected,
+        {FlywheelProcessingMethod.ocr});
+    cloud.fail = false;
+    await tester.tap(find.text('AI'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Process Photos'));
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+      }
+    });
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+        find.text('AI processing successful.'), 150);
+    expect(find.text('AI processing successful.'), findsOneWidget);
+    final reprocessed =
+        (await FlywheelShiftStorage(documentsDirectory: () async => directory)
+                .load('method-job'))
+            .forWell('well-id');
+    expect(reprocessed.current['Oil meter'], '45.5');
+    expect(reprocessed.current['Water meter'], '-12.5');
+    expect(reprocessed.previousPhotos, ['flywheel_photos/123.jpg']);
+    expect(reprocessed.currentPhotos, ['flywheel_photos/123.jpg']);
+  });
+
+  test('reprocessing preserves corrections and updates extracted temperatures',
+      () {
+    final well = FlywheelWellDraft(
+        current: {'Water meter': '-12.5'},
+        manual: {'Choke': '32', 'Wellhead Temp (°F)': '80'});
+    well.applyOcr(
+        const FlywheelOcrResult({
+          'Water meter': '100',
+          'Tubing pressure': '12.3',
+          'Wellhead Temp (°F)': '81',
+          'Gas Meter Run Temp (°F)': '-5.2',
+        }, {}),
+        isCurrent: true);
+    well.applyOcr(
+        const FlywheelOcrResult({
+          'Tubing pressure': '14.4',
+          'Wellhead Temp (°F)': '82',
+          'Gas Meter Run Temp (°F)': '-6.1',
+        }, {}),
+        isCurrent: true);
+    final restored = FlywheelWellDraft.fromJson(well.toJson());
+    expect(restored.current['Water meter'], '-12.5');
+    expect(restored.current['Tubing pressure'], '14.4');
+    expect(restored.manual['Wellhead Temp (°F)'], '80');
+    expect(restored.manual['Gas Meter Run Temp (°F)'], '-6.1');
+    expect(restored.manual['Choke'], '32');
   });
 
   testWidgets(
@@ -250,6 +456,7 @@ void main() {
     await tester.pumpAndSettle();
     final camera = find.byKey(const ValueKey('well-id-previous-camera'));
     await tester.ensureVisible(camera);
+    await tester.pumpAndSettle();
     await tester.tap(camera);
     await tester.pumpAndSettle();
     expect(

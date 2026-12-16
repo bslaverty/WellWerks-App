@@ -4,6 +4,7 @@ import worker from '../src/index.js';
 
 let upstreamCalls = 0;
 let upstreamResult;
+let upstreamRequest;
 let authStatus = 204;
 let authCalls = [];
 const originalFetch = globalThis.fetch;
@@ -23,17 +24,22 @@ const env = {
 const names = ['Tubing pressure', 'Casing pressure', 'Static pressure (flowline)',
   'Oil meter', 'Water meter', 'Sales gas meter', 'Injection cumulative',
   'Injection today', 'Injection yesterday', 'Buyback cumulative',
-  'Buyback today', 'Buyback yesterday'];
+  'Buyback today', 'Buyback yesterday', 'Wellhead Temp (°F)',
+  'Separator Fluid Temp (°F)', 'Gas Meter Run Temp (°F)'];
 const values = Object.fromEntries(names.map(name => [name, null]));
 values['Water meter'] = '19959';
+values['Wellhead Temp (°F)'] = '-12.5';
 
 before(() => {
-  globalThis.fetch = async input => {
+  globalThis.fetch = async (input, options) => {
     const url = typeof input === 'string' ? input : input.url;
     if (url === 'https://api.openai.com/v1/responses') {
       upstreamCalls++;
+      upstreamRequest = JSON.parse(options.body);
+      const requested = upstreamRequest.text.format.schema.required;
+      const responseValues = Object.fromEntries(requested.map(name => [name, values[name]]));
       return Response.json(upstreamResult ?? {
-        status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(values) }] }],
+        status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(responseValues) }] }],
       });
     }
     throw new Error('Unexpected request');
@@ -69,7 +75,10 @@ test('rejects invalid authentication, unavailable services, bad JSON and oversiz
   assert.equal((await worker.fetch(request(), { ...env, APP_ATTEST_BUNDLE_ID: '' })).status, 503);
   assert.equal((await worker.fetch(request('/v1/flywheel/extract', '{}', { 'X-App-Attest-Key': 'invalid' }), env)).status, 401);
   authStatus = 401;
-  assert.equal((await worker.fetch(request(), env)).status, 401);
+  const denied = await worker.fetch(request(), env);
+  assert.equal(denied.status, 401);
+  assert.equal(denied.headers.get('X-Flywheel-Attest'), 'no');
+  assert.equal(denied.headers.get('X-Flywheel-AI'), 'not attempted');
   authStatus = 503;
   assert.equal((await worker.fetch(request(), env)).status, 503);
   authStatus = 204;
@@ -86,14 +95,26 @@ test('preserves quota, image validation and exact extraction body', async () => 
   assert.equal((await worker.fetch(request('/v1/flywheel/extract', JSON.stringify({ photos: ['https://example.test/a.jpg'] })), env)).status, 400);
   assert.equal((await worker.fetch(request('/v1/flywheel/extract', JSON.stringify({ photos: ['data:image/jpeg;base64,'] })), env)).status, 400);
   assert.equal(upstreamCalls, start);
-  const body = '{ "photos" : ["data:image/jpeg;base64,YQ=="] }';
+  const legacy = await worker.fetch(request(), env);
+  assert.deepEqual((await legacy.json()).readings, { 'Water meter': '19959' });
+  const body = '{ "photos" : ["data:image/jpeg;base64,YQ=="], "includeTemperatures": true }';
   const result = await worker.fetch(request('/v1/flywheel/extract', body), env);
   assert.equal(result.status, 200);
+  assert.equal(result.headers.get('X-Flywheel-Worker'), 'yes');
+  assert.equal(result.headers.get('X-Flywheel-Attest'), 'yes');
+  assert.equal(result.headers.get('X-Flywheel-AI'), 'yes');
+  assert.match(upstreamRequest.input[0].content, /not instantaneous flow rates/);
+  assert.match(upstreamRequest.input[0].content, /Never infer obscured digits/);
   assert.equal(Buffer.from(authCalls.at(-1).options.body).toString(), body);
   const output = await result.json();
-  assert.deepEqual(output.readings, { 'Water meter': '19959' });
+  assert.deepEqual(output.readings, { 'Water meter': '19959', 'Wellhead Temp (°F)': '-12.5' });
   assert.match(output.warnings['Water meter'], /review required/);
   upstreamResult = { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '{"Water meter":"12 PSI"}' }] }] };
-  try { assert.equal((await worker.fetch(request(), env)).status, 502); }
+  try {
+    const invalid = await worker.fetch(request(), env);
+    assert.equal(invalid.status, 502);
+    assert.equal(invalid.headers.get('X-Flywheel-Attest'), 'yes');
+    assert.equal(invalid.headers.get('X-Flywheel-AI'), 'no');
+  }
   finally { upstreamResult = null; }
 });

@@ -41,6 +41,12 @@ const flywheelReadingFields = <String>[
   'Buyback yesterday',
 ];
 
+const flywheelTemperatureFields = <String>[
+  'Wellhead Temp (°F)',
+  'Separator Fluid Temp (°F)',
+  'Gas Meter Run Temp (°F)',
+];
+
 class FlywheelWellDraft {
   FlywheelWellDraft({
     this.included = true,
@@ -55,6 +61,7 @@ class FlywheelWellDraft {
     List<String>? currentPhotos,
     List<String>? previousExtracted,
     List<String>? currentExtracted,
+    List<String>? manualExtracted,
     Map<String, String>? previousWarnings,
     Map<String, String>? currentWarnings,
     this.previousTime,
@@ -66,6 +73,7 @@ class FlywheelWellDraft {
         currentPhotos = currentPhotos ?? [],
         previousExtracted = previousExtracted ?? [],
         currentExtracted = currentExtracted ?? [],
+        manualExtracted = manualExtracted ?? [],
         previousWarnings = previousWarnings ?? {},
         currentWarnings = currentWarnings ?? {};
 
@@ -81,6 +89,7 @@ class FlywheelWellDraft {
   final List<String> currentPhotos;
   final List<String> previousExtracted;
   final List<String> currentExtracted;
+  final List<String> manualExtracted;
   final Map<String, String> previousWarnings;
   final Map<String, String> currentWarnings;
   DateTime? previousTime;
@@ -94,10 +103,31 @@ class FlywheelWellDraft {
       values.remove(field);
     }
     extracted.clear();
+    if (isCurrent) {
+      for (final field in manualExtracted) {
+        manual.remove(field);
+      }
+      manualExtracted.clear();
+    }
     warnings
       ..clear()
-      ..addAll(result.warnings);
+      ..addAll(Map.fromEntries(result.warnings.entries.where((entry) =>
+          !flywheelTemperatureFields.contains(entry.key) ||
+          (isCurrent &&
+              ((manual[entry.key] ?? '').trim().isEmpty ||
+                  manualExtracted.contains(entry.key))))));
     for (final entry in result.readings.entries) {
+      if (flywheelTemperatureFields.contains(entry.key)) {
+        if (isCurrent &&
+            ((manual[entry.key] ?? '').trim().isEmpty ||
+                manualExtracted.contains(entry.key))) {
+          manual[entry.key] = entry.value;
+          if (!manualExtracted.contains(entry.key)) {
+            manualExtracted.add(entry.key);
+          }
+        }
+        continue;
+      }
       if ((values[entry.key] ?? '').trim().isEmpty) {
         values[entry.key] = entry.value;
         extracted.add(entry.key);
@@ -126,6 +156,7 @@ class FlywheelWellDraft {
       currentPhotos: paths(json['currentPhotos']),
       previousExtracted: paths(json['previousExtracted']),
       currentExtracted: paths(json['currentExtracted']),
+      manualExtracted: paths(json['manualExtracted']),
       previousWarnings: strings(json['previousWarnings']),
       currentWarnings: strings(json['currentWarnings']),
       previousTime: DateTime.tryParse(json['previousTime'] as String? ?? ''),
@@ -146,6 +177,7 @@ class FlywheelWellDraft {
         'currentPhotos': currentPhotos,
         'previousExtracted': previousExtracted,
         'currentExtracted': currentExtracted,
+        'manualExtracted': manualExtracted,
         'previousWarnings': previousWarnings,
         'currentWarnings': currentWarnings,
         'previousTime': previousTime?.toIso8601String(),
