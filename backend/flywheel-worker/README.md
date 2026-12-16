@@ -1,8 +1,10 @@
 # Flywheel AI and App Attest
 
-Status: prepared locally, **not deployed or validated on an iPhone**. The
-Worker no longer requires operator accounts or codes. The existing live Worker
-has not been inspected or secured by these local changes.
+Status: deployed to `wellwerks-ai` as version
+`41f6d404-547c-495a-b09e-a0b1c4c406e3`; **not yet validated on an iPhone**.
+The Worker no longer requires operator accounts or codes. An unauthenticated
+request returned the expected rejection and evidence-capability header; this
+does not validate App Attest or live AI extraction.
 
 ## Apple Developer setup
 
@@ -20,7 +22,7 @@ has not been inspected or secured by these local changes.
    builds must use explicitly selected offline OCR. Confirm entitlement and signature in the
    signed IPA. App Attest requires a supported physical device.
 4. On a Mac with current Xcode and Flutter, build and test a signed TestFlight
-   IPA after deployment is approved. Verify key registration, individual-photo
+   IPA. Verify key registration, individual-photo
    processing, well/period confirmation, explicit OCR selection, reinstall,
    unsupported-device behavior, exhausted quota, and reading review. Production
    attestation and Cloudflare runtime compatibility have not been tested here.
@@ -35,7 +37,7 @@ has not been inspected or secured by these local changes.
    and publishes to TestFlight. Confirm signing succeeds and inspect the
    archived app's entitlements, particularly
    `com.apple.developer.devicecheck.appattest-environment = production`.
-3. Confirm build 317 is unused before publishing and that
+3. Confirm build 318 is unused before publishing and that
    `APP_STORE_BUILD_NUMBER` does not override it in Codemagic. No OpenAI key or
    shared application authentication secret is needed in Codemagic or the
    Flutter app.
@@ -71,9 +73,9 @@ has not been inspected or secured by these local changes.
    limit is a request count, not a dollar cap. Model and image-token prices
    vary, so set provider spending controls and alerts. Cloudflare's rate limits
    are approximate per location, unlike the global quota.
-7. Once specifically approved, validate this code with a separate staging
-   Worker and secret, deploy using `npx wrangler deploy`, then run signed
-   TestFlight checks. Confirm the hostname is
+7. For future updates, validate changes with a separate staging Worker and
+   secret before deployment, then run signed TestFlight checks. Confirm the
+   hostname is
    `wellwerks-ai.bslaverty.workers.dev`. Avoid logging image bodies, assertions,
    attestations, or credentials. AI inference is billable and requires network
    access. Review privacy, provider retention and operator/customer permission
