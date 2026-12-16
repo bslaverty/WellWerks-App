@@ -122,4 +122,31 @@ void main() {
       expect(error.diagnostics, contains('App Attest: yes'));
     }
   });
+
+  test('AI result preserves safe model metadata and uncertain warnings',
+      () async {
+    const channel = MethodChannel('wellwerks/flywheel_attest');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {
+              'readings': {'Water meter': '-12.5'},
+              'warnings': {
+                'Oil meter': 'Uncertain or unreadable: review photo'
+              },
+              'model': 'gpt-6-astra',
+              'displayType': 'Production display',
+              'wellIdentifier': 'Well 2',
+            });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final result = await const FlywheelAttestedCloudExtractor().extract([
+      [1]
+    ]);
+    expect(result.aiModel, 'gpt-6-astra');
+    expect(result.displayType, 'Production display');
+    expect(result.wellIdentifier, 'Well 2');
+    expect(result.warnings['Oil meter'], contains('Uncertain'));
+    expect(result.readings['Water meter'], '-12.5');
+  });
 }

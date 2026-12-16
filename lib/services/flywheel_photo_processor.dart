@@ -48,6 +48,8 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
         'request': 'Cloudflare rejected the photo request.',
         'image': 'Photos could not be prepared, or exceed the AI limits.',
         'invalid_response': 'The AI service returned an invalid response.',
+        'upgrade_required':
+            'The AI service needs an approved update before safe processing.',
       };
       final details = error.details;
       final diagnostic = details is Map
@@ -78,13 +80,35 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
       }
       readings[entry.key as String] = entry.value as String;
     }
-    return FlywheelOcrResult(
-        readings,
-        {
-          for (final field in readings.keys)
-            field: 'AI reading: operator review required'
-        },
-        diagnostics: _diagnostics(response['diagnostics']));
+    final warnings = <String, String>{
+      for (final field in readings.keys)
+        field: 'AI reading: operator review required'
+    };
+    final rawWarnings = response['warnings'];
+    if (rawWarnings is Map) {
+      for (final entry in rawWarnings.entries) {
+        if (entry.key is String &&
+            (flywheelReadingFields.contains(entry.key) ||
+                flywheelTemperatureFields.contains(entry.key)) &&
+            entry.value == 'Uncertain or unreadable: review photo') {
+          warnings[entry.key as String] =
+              'Uncertain or unreadable: review photo';
+        }
+      }
+    }
+    String? safeText(dynamic value) => value is String &&
+            value.length <= 120 &&
+            !RegExp(r'[\x00-\x1f]').hasMatch(value)
+        ? value
+        : null;
+    final model = safeText(response['model']);
+    return FlywheelOcrResult(readings, warnings,
+        diagnostics: _diagnostics(response['diagnostics']),
+        displayType: safeText(response['displayType']),
+        wellIdentifier: safeText(response['wellIdentifier']),
+        aiModel: model != null && RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(model)
+            ? model
+            : null);
   }
 
   static String _diagnostics(dynamic value) {

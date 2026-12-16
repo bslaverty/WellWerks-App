@@ -15,6 +15,14 @@ import 'package:wellwerks/services/flywheel_ocr_parser.dart';
 import 'package:wellwerks/services/flywheel_photo_processor.dart';
 import 'package:wellwerks/services/job_storage_service.dart';
 
+Future<void> confirmIfVisible(WidgetTester tester) async {
+  final confirm = find.text('Confirm and apply');
+  if (confirm.evaluate().isNotEmpty) {
+    await tester.tap(confirm);
+    await tester.pump(const Duration(milliseconds: 300));
+  }
+}
+
 class _FakeRecognizer implements FlywheelTextRecognizer {
   _FakeRecognizer({this.gate});
   final Future<void>? gate;
@@ -185,7 +193,7 @@ void main() {
         }
         fail('Timed out waiting for the selected photo to be saved');
       });
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 500));
     }
 
     await tester.pumpWidget(MaterialApp(
@@ -205,13 +213,13 @@ void main() {
     await tapAndWaitForPhoto(alphaCamera,
         (draft) => draft.forWell('alpha-id').previousPhotos.isNotEmpty);
     await tester.ensureVisible(alphaLibrary);
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 500));
     await tapAndWaitForPhoto(alphaLibrary,
         (draft) => draft.forWell('alpha-id').currentPhotos.isNotEmpty);
     final betaCamera = find.byKey(const ValueKey('beta-id-current-camera'));
     await tester.scrollUntilVisible(betaCamera, 300);
     await tester.ensureVisible(betaCamera);
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 500));
     await tapAndWaitForPhoto(betaCamera,
         (draft) => draft.forWell('beta-id').currentPhotos.isNotEmpty);
     final saved = await FlywheelShiftStorage().load('photo-job');
@@ -223,16 +231,17 @@ void main() {
         sources, [ImageSource.camera, ImageSource.gallery, ImageSource.camera]);
     await tester.scrollUntilVisible(find.text('Process Photos'), -300);
     await tester.ensureVisible(find.text('Process Photos'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 500));
     await tester.scrollUntilVisible(find.text('OCR'), -150);
     await tester.tap(find.text('OCR'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 500));
     await tester.ensureVisible(find.text('Process Photos'));
     await tester.runAsync(() async {
       await tester.tap(find.text('Process Photos'));
       for (var i = 0; i < 200; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 50));
         await tester.pump();
+        await confirmIfVisible(tester);
         final draft = await FlywheelShiftStorage().load('photo-job');
         if (draft.forWell('beta-id').current['Static pressure (flowline)'] ==
             '125.5') {
@@ -341,6 +350,7 @@ void main() {
       for (var i = 0; i < 20; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 50));
         await tester.pump();
+        await confirmIfVisible(tester);
       }
     });
     await tester.pumpAndSettle();
@@ -366,6 +376,7 @@ void main() {
       for (var i = 0; i < 20; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 50));
         await tester.pump();
+        await confirmIfVisible(tester);
       }
     });
     await tester.pumpAndSettle();
@@ -397,6 +408,7 @@ void main() {
       for (var i = 0; i < 20; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 50));
         await tester.pump();
+        await confirmIfVisible(tester);
       }
     });
     await tester.pumpAndSettle();
@@ -411,6 +423,77 @@ void main() {
     expect(reprocessed.current['Water meter'], '-12.5');
     expect(reprocessed.previousPhotos, ['flywheel_photos/123.jpg']);
     expect(reprocessed.currentPhotos, ['flywheel_photos/123.jpg']);
+  });
+
+  testWidgets('individual photo requires assignment confirmation',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'flywheel_photo_processing_method': 'ocr'});
+    final directory = Directory.systemTemp.createTempSync('flywheel-single-');
+    addTearDown(() async {
+      try {
+        await directory.delete(recursive: true);
+      } on FileSystemException {
+        if (!Platform.isWindows) rethrow;
+      }
+    });
+    final photoDirectory =
+        Directory('${directory.path}${Platform.pathSeparator}flywheel_photos');
+    photoDirectory.createSync();
+    File('${photoDirectory.path}${Platform.pathSeparator}123.jpg')
+        .writeAsBytesSync([1, 2, 3]);
+    await JobStorageService()
+        .saveActiveJob(JobSetup(id: 'single-job', wellEntries: const [
+      JobSetupWell(id: 'a', name: 'Alpha'),
+      JobSetupWell(id: 'b', name: 'Beta'),
+    ]));
+    final draft = FlywheelShiftDraft();
+    draft.forWell('a').previousPhotos.add('flywheel_photos/123.jpg');
+    draft.forWell('b').currentPhotos.add('flywheel_photos/123.jpg');
+    await FlywheelShiftStorage(documentsDirectory: () async => directory)
+        .save('single-job', draft);
+    final recognizer = _FakeRecognizer();
+    await tester.pumpWidget(MaterialApp(
+        home: FlywheelShiftChangeScreen(
+            documentsDirectory: () async => directory,
+            extractor: FlywheelOnDeviceExtractor(recognizer))));
+    await tester.pumpAndSettle();
+    final button = find.byKey(const ValueKey('b-current-process-0'));
+    await tester.scrollUntilVisible(button, 300);
+    Future<void> process(String action) async {
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(button);
+        for (var i = 0; i < 100; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tester.pump();
+          if (find.text(action).evaluate().isNotEmpty) {
+            expect(find.text('Beta - Current readings'), findsOneWidget);
+            await tester.tap(find.text(action));
+            for (var j = 0; j < 20; j++) {
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+              await tester.pump();
+            }
+            return;
+          }
+        }
+        fail('Assignment confirmation did not appear');
+      });
+      await tester.pumpAndSettle();
+    }
+
+    await process('Do not apply');
+    var saved = await FlywheelShiftStorage().load('single-job');
+    expect(saved.forWell('b').current, isEmpty);
+    await process('Confirm and apply');
+    saved = await FlywheelShiftStorage().load('single-job');
+    expect(saved.forWell('b').current['Static pressure (flowline)'], '125.5');
+    expect(saved.forWell('b').previous, isEmpty);
+    expect(saved.forWell('a').previous, isEmpty);
+    expect(saved.forWell('b').currentPhotoMethods['flywheel_photos/123.jpg'],
+        'OCR');
+    expect(recognizer.calls, 2);
   });
 
   test('reprocessing preserves corrections and updates extracted temperatures',
@@ -439,6 +522,37 @@ void main() {
     expect(restored.manual['Wellhead Temp (°F)'], '80');
     expect(restored.manual['Gas Meter Run Temp (°F)'], '-6.1');
     expect(restored.manual['Choke'], '32');
+  });
+
+  test(
+      'individual photo processing keeps periods, sources and corrections separate',
+      () {
+    final well = FlywheelWellDraft(current: {'Water meter': 'manual'});
+    well.applyPhotoOcr(
+        const FlywheelOcrResult({'Oil meter': '10', 'Water meter': '20'}, {}),
+        isCurrent: true,
+        photo: 'current-a');
+    well.applyPhotoOcr(
+        const FlywheelOcrResult(
+            {'Oil meter': '11', 'Tubing pressure': '90'}, {}),
+        isCurrent: true,
+        photo: 'current-b');
+    well.applyPhotoOcr(const FlywheelOcrResult({'Oil meter': '3'}, {}),
+        isCurrent: false, photo: 'previous');
+    expect(well.current['Oil meter'], '10');
+    expect(well.currentWarnings['Oil meter'], contains('Conflicting'));
+    expect(well.current['Water meter'], 'manual');
+    well.applyPhotoOcr(const FlywheelOcrResult({'Oil meter': '12'}, {}),
+        isCurrent: true, photo: 'current-a');
+    final stored = FlywheelWellDraft.fromJson(well.toJson());
+    expect(stored.previous['Oil meter'], '3');
+    expect(stored.current['Oil meter'], '12');
+    expect(stored.currentWarnings['Oil meter'], contains('Conflicting'));
+    expect(stored.current['Tubing pressure'], '90');
+    stored.clearPhotoResults('current-a', isCurrent: true);
+    expect(stored.current['Oil meter'], isNull);
+    expect(stored.current['Water meter'], 'manual');
+    expect(stored.current['Tubing pressure'], '90');
   });
 
   testWidgets(

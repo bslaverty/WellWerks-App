@@ -6,7 +6,9 @@ a server, and does not contact Cloudflare. AI is the default selection; the
 last choice is remembered. AI failures do not fall back automatically.
 Saved photos can be processed again with either method. Existing manual fields
 and manually corrected readings are not replaced. The operator must review all
-readings and enter missing values.
+readings and enter missing values. Use the scanner icon on an individual photo
+to reprocess it. Confirm the well and reading period before applying results;
+the display alone cannot establish when a photo was taken.
 
 The parser uses recognized text, confidence and normalized bounding boxes. It
 only accepts explicit pressure and meter labels and unambiguous numeric values

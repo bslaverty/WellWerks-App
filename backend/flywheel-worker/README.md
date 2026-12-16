@@ -20,10 +20,10 @@ has not been inspected or secured by these local changes.
    builds must use explicitly selected offline OCR. Confirm entitlement and signature in the
    signed IPA. App Attest requires a supported physical device.
 4. On a Mac with current Xcode and Flutter, build and test a signed TestFlight
-   IPA after deployment is approved. Verify key registration, repeated requests,
-   explicit OCR selection, reinstall, unsupported-device behavior, exhausted quota,
-   and reading review. Production attestation and Cloudflare runtime
-   compatibility have not been tested here.
+   IPA after deployment is approved. Verify key registration, individual-photo
+   processing, well/period confirmation, explicit OCR selection, reinstall,
+   unsupported-device behavior, exhausted quota, and reading review. Production
+   attestation and Cloudflare runtime compatibility have not been tested here.
 
 ## Codemagic setup
 
@@ -64,7 +64,7 @@ has not been inspected or secured by these local changes.
    `315001` and `315002` are unused. Workers Free supports SQLite Durable
    Objects within its published limits; verify plan limits and pricing.
    `IP_LIMITER` and `USER_LIMITER` each allow approximately 30 requests per
-   minute per Cloudflare location. Each extraction also needs a challenge;
+   minute per Cloudflare location. Each photo extraction also needs a challenge;
    shared carrier IPs can affect multiple testers.
 6. `FLYWHEEL_QUOTA` serializes a global UTC-day reservation before each OpenAI
    request; unsuccessful upstream requests still consume a reservation. The
@@ -93,19 +93,26 @@ app-instance integrity, not a tester's identity, and an attacker with access
 to a valid instance may still consume quota. Consider an independent security
 review before production use.
 
-The server tells the model not to guess, but an AI model can still produce
-incorrect or fabricated values. All extracted values require human review.
+The configured model is `gpt-6-astra`, selected for its vision input,
+structured output and documented `original` image detail support. Access and
+actual accuracy must be checked with the deployed account and representative
+photos; this is not a verified accuracy improvement. The actual model returned
+by the service is shown in processing results, or `unknown` if not reported.
+The model may still produce incorrect or fabricated values. All extracted
+values require human review.
 Cloud failures, quota limits, unsupported App Attest, and image processing
 errors are reported without fallback; the operator can retry AI or select Apple
 Vision OCR. Saved photos can be reprocessed and operator corrections remain.
-Processing diagnostics show only stage outcomes and the result method, not
-photo contents or credentials. The stage headers, improved prompt and
-temperature extraction require deployment of this Worker; older deployed
-versions use the existing extraction schema and report unknown stage status.
-Manual entry remains available. The
-Worker accepts up to three JPEG/PNG/WebP data URLs per reading period, at most
-8 MiB per request. The iOS bridge converts images to JPEG. More than three
-photos or an oversized request requires explicitly selecting local recognition.
+Processing diagnostics show only stage outcomes, model and method, not photo
+contents or credentials. AI processing requires deployment of the updated
+Worker; an older Worker is rejected rather than silently used. Photos are sent
+individually as full-resolution, orientation-normalized PNG without original
+metadata. Requests above 8 MiB are rejected rather than downscaled: use a
+smaller original or crop and verify its legibility. The operator must confirm
+the well and reading period for every processed photo; the model cannot verify
+the period from the screen. Conflicting readings remain flagged for manual
+review. One photo uses one quota reservation; selecting OCR remains offline.
+Manual entry remains available.
 
 The Worker tests use generated signatures and mocked attestation rather than an
 Apple-issued TestFlight attestation. TestFlight signing, the Apple trust chain,

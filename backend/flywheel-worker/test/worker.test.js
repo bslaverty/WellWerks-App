@@ -36,9 +36,19 @@ before(() => {
     if (url === 'https://api.openai.com/v1/responses') {
       upstreamCalls++;
       upstreamRequest = JSON.parse(options.body);
-      const requested = upstreamRequest.text.format.schema.required;
-      const responseValues = Object.fromEntries(requested.map(name => [name, values[name]]));
+      const schema = upstreamRequest.text.format.schema;
+      const evidence = Object.hasOwn(schema.properties, 'readings');
+      const requested = evidence ? schema.properties.readings.required : schema.required;
+      const responseValues = evidence ? {
+        displayType: 'Production display', wellIdentifier: 'Well 2',
+        readings: Object.fromEntries(requested.map(name => [name, {
+          value: values[name], label: values[name] === null ? null :
+            name === 'Water meter' ? 'Water Meter Total BBL' : name,
+          state: values[name] === null ? 'missing' : 'clear',
+        }])),
+      } : Object.fromEntries(requested.map(name => [name, values[name]]));
       return Response.json(upstreamResult ?? {
+        model: 'gpt-6-astra',
         status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(responseValues) }] }],
       });
     }
@@ -117,4 +127,38 @@ test('preserves quota, image validation and exact extraction body', async () => 
     assert.equal(invalid.headers.get('X-Flywheel-AI'), 'no');
   }
   finally { upstreamResult = null; }
+});
+
+test('one-photo evidence request reports actual model and excludes uncertain readings', async () => {
+  const body = JSON.stringify({ photos: ['data:image/jpeg;base64,YQ=='], includeTemperatures: true, includeEvidence: true });
+  const result = await worker.fetch(request('/v1/flywheel/extract', body), env);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('X-Flywheel-Evidence'), 'yes');
+  const output = await result.json();
+  assert.equal(output.model, 'gpt-6-astra');
+  assert.equal(output.displayType, 'Production display');
+  assert.equal(output.wellIdentifier, 'Well 2');
+  assert.equal(output.readings['Water meter'], '19959');
+  assert.equal(upstreamRequest.model, 'gpt-6-astra');
+  assert.equal(upstreamRequest.input[1].content[1].detail, 'original');
+  const evidence = Object.fromEntries(names.map(name => [name, {
+    value: null, label: null, state: 'missing',
+  }]));
+  evidence['Water meter'] = { value: '99999', label: 'Water Total', state: 'uncertain' };
+  evidence['Sales gas meter'] = { value: '123', label: 'Production Meter Today Total MCF', state: 'clear' };
+  upstreamResult = { model: 'gpt-6-astra', status: 'completed', output: [
+    { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({
+      displayType: 'Production display', wellIdentifier: null, readings: evidence,
+    }) }] },
+  ] };
+  try {
+    const uncertain = await worker.fetch(request('/v1/flywheel/extract', body), env);
+    const data = await uncertain.json();
+    assert.equal(data.readings['Water meter'], undefined);
+    assert.equal(data.warnings['Water meter'], 'Uncertain or unreadable: review photo');
+    assert.equal(data.readings['Sales gas meter'], undefined);
+    assert.equal(data.warnings['Sales gas meter'], 'Uncertain or unreadable: review photo');
+    const multi = JSON.stringify({ photos: ['data:image/jpeg;base64,YQ==', 'data:image/jpeg;base64,YQ=='], includeEvidence: true });
+    assert.equal((await worker.fetch(request('/v1/flywheel/extract', multi), env)).status, 400);
+  } finally { upstreamResult = null; }
 });

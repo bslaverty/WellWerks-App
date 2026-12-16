@@ -64,6 +64,13 @@ class FlywheelWellDraft {
     List<String>? manualExtracted,
     Map<String, String>? previousWarnings,
     Map<String, String>? currentWarnings,
+    Map<String, String>? previousPhotoSources,
+    Map<String, String>? currentPhotoSources,
+    Map<String, String>? manualPhotoSources,
+    Map<String, String>? previousPhotoMethods,
+    Map<String, String>? currentPhotoMethods,
+    Map<String, String>? previousPhotoModels,
+    Map<String, String>? currentPhotoModels,
     this.previousTime,
     this.currentTime,
   })  : manual = manual ?? {},
@@ -75,7 +82,14 @@ class FlywheelWellDraft {
         currentExtracted = currentExtracted ?? [],
         manualExtracted = manualExtracted ?? [],
         previousWarnings = previousWarnings ?? {},
-        currentWarnings = currentWarnings ?? {};
+        currentWarnings = currentWarnings ?? {},
+        previousPhotoSources = previousPhotoSources ?? {},
+        currentPhotoSources = currentPhotoSources ?? {},
+        manualPhotoSources = manualPhotoSources ?? {},
+        previousPhotoMethods = previousPhotoMethods ?? {},
+        currentPhotoMethods = currentPhotoMethods ?? {},
+        previousPhotoModels = previousPhotoModels ?? {},
+        currentPhotoModels = currentPhotoModels ?? {};
 
   bool included;
   String injectionSource;
@@ -92,6 +106,13 @@ class FlywheelWellDraft {
   final List<String> manualExtracted;
   final Map<String, String> previousWarnings;
   final Map<String, String> currentWarnings;
+  final Map<String, String> previousPhotoSources;
+  final Map<String, String> currentPhotoSources;
+  final Map<String, String> manualPhotoSources;
+  final Map<String, String> previousPhotoMethods;
+  final Map<String, String> currentPhotoMethods;
+  final Map<String, String> previousPhotoModels;
+  final Map<String, String> currentPhotoModels;
   DateTime? previousTime;
   DateTime? currentTime;
 
@@ -99,6 +120,8 @@ class FlywheelWellDraft {
     final values = isCurrent ? current : previous;
     final extracted = isCurrent ? currentExtracted : previousExtracted;
     final warnings = isCurrent ? currentWarnings : previousWarnings;
+    (isCurrent ? currentPhotoSources : previousPhotoSources).clear();
+    if (isCurrent) manualPhotoSources.clear();
     for (final field in extracted) {
       values.remove(field);
     }
@@ -135,6 +158,66 @@ class FlywheelWellDraft {
     }
   }
 
+  void applyPhotoOcr(FlywheelOcrResult result,
+      {required bool isCurrent, required String photo}) {
+    final values = isCurrent ? current : previous;
+    final extracted = isCurrent ? currentExtracted : previousExtracted;
+    final sources = isCurrent ? currentPhotoSources : previousPhotoSources;
+    final warnings = isCurrent ? currentWarnings : previousWarnings;
+    final conflicts = Map<String, String>.fromEntries(warnings.entries.where(
+        (entry) =>
+            entry.value == 'Conflicting photo readings: review manually'));
+    clearPhotoResults(photo, isCurrent: isCurrent);
+    for (final entry in result.warnings.entries) {
+      if (isCurrent || !flywheelTemperatureFields.contains(entry.key)) {
+        warnings[entry.key] = entry.value;
+      }
+    }
+    for (final entry in result.readings.entries) {
+      final temperature = flywheelTemperatureFields.contains(entry.key);
+      if (temperature && !isCurrent) continue;
+      final target = temperature ? manual : values;
+      final targetExtracted = temperature ? manualExtracted : extracted;
+      final targetSources = temperature ? manualPhotoSources : sources;
+      final existing = (target[entry.key] ?? '').trim();
+      if (existing.isEmpty) {
+        target[entry.key] = entry.value;
+        if (!result.warnings.containsKey(entry.key)) warnings.remove(entry.key);
+        if (!targetExtracted.contains(entry.key)) {
+          targetExtracted.add(entry.key);
+        }
+        targetSources[entry.key] = photo;
+      } else if (targetExtracted.contains(entry.key) &&
+          existing != entry.value) {
+        warnings[entry.key] = 'Conflicting photo readings: review manually';
+      }
+    }
+    warnings.addAll(conflicts);
+  }
+
+  void clearPhotoResults(String photo, {required bool isCurrent}) {
+    final warnings = isCurrent ? currentWarnings : previousWarnings;
+    void clear(Map<String, String> fields, List<String> extracted,
+        Map<String, String> sources) {
+      for (final field in sources.keys.toList()) {
+        if (sources[field] == photo && extracted.contains(field)) {
+          fields.remove(field);
+          extracted.remove(field);
+          sources.remove(field);
+          warnings[field] = 'Photo removed or unreadable: review manually';
+        }
+      }
+    }
+
+    clear(
+        isCurrent ? current : previous,
+        isCurrent ? currentExtracted : previousExtracted,
+        isCurrent ? currentPhotoSources : previousPhotoSources);
+    if (isCurrent) clear(manual, manualExtracted, manualPhotoSources);
+    (isCurrent ? currentPhotoMethods : previousPhotoMethods).remove(photo);
+    (isCurrent ? currentPhotoModels : previousPhotoModels).remove(photo);
+  }
+
   factory FlywheelWellDraft.fromJson(Map<String, dynamic> json) {
     Map<String, String> strings(dynamic value) => value is Map
         ? value.map((key, value) => MapEntry(key.toString(), value.toString()))
@@ -159,6 +242,13 @@ class FlywheelWellDraft {
       manualExtracted: paths(json['manualExtracted']),
       previousWarnings: strings(json['previousWarnings']),
       currentWarnings: strings(json['currentWarnings']),
+      previousPhotoSources: strings(json['previousPhotoSources']),
+      currentPhotoSources: strings(json['currentPhotoSources']),
+      manualPhotoSources: strings(json['manualPhotoSources']),
+      previousPhotoMethods: strings(json['previousPhotoMethods']),
+      currentPhotoMethods: strings(json['currentPhotoMethods']),
+      previousPhotoModels: strings(json['previousPhotoModels']),
+      currentPhotoModels: strings(json['currentPhotoModels']),
       previousTime: DateTime.tryParse(json['previousTime'] as String? ?? ''),
       currentTime: DateTime.tryParse(json['currentTime'] as String? ?? ''),
     );
@@ -180,6 +270,13 @@ class FlywheelWellDraft {
         'manualExtracted': manualExtracted,
         'previousWarnings': previousWarnings,
         'currentWarnings': currentWarnings,
+        'previousPhotoSources': previousPhotoSources,
+        'currentPhotoSources': currentPhotoSources,
+        'manualPhotoSources': manualPhotoSources,
+        'previousPhotoMethods': previousPhotoMethods,
+        'currentPhotoMethods': currentPhotoMethods,
+        'previousPhotoModels': previousPhotoModels,
+        'currentPhotoModels': currentPhotoModels,
         'previousTime': previousTime?.toIso8601String(),
         'currentTime': currentTime?.toIso8601String(),
       };

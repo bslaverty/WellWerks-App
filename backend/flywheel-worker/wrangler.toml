@@ -11,7 +11,7 @@ enabled = true
 [observability.logs]
 enabled = true
 [vars]
-OPENAI_MODEL = "gpt-4o-mini"
+OPENAI_MODEL = "gpt-6-astra"
 APP_ATTEST_TEAM_ID = "B665R67GRF"
 APP_ATTEST_BUNDLE_ID = "com.bslaverty.wellwerksapp"
 DAILY_REQUEST_LIMIT = "100"

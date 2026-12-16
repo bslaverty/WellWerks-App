@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wellwerks/services/flywheel_shift_service.dart';
 import 'package:wellwerks/utils/flywheel_shift_calculations.dart';
 
 void main() {
@@ -48,5 +49,65 @@ void main() {
                 yesterdayTotal: 100)
             .value,
         15);
+  });
+
+  test('reference photo readings produce the supplied one-hour rates', () {
+    final schedule =
+        FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4, 30), 5, 0);
+    final first = FlywheelWellDraft(
+      previous: {
+        'Oil meter': '153',
+        'Water meter': '19763',
+        'Sales gas meter': '4582',
+        'Injection cumulative': '4732',
+      },
+      current: {
+        'Oil meter': '156',
+        'Water meter': '19959',
+        'Sales gas meter': '4638',
+        'Injection cumulative': '4785',
+      },
+    );
+    final second = FlywheelWellDraft(
+      injectionSource: 'Today Total',
+      previous: {
+        'Oil meter': '38',
+        'Water meter': '17250',
+        'Sales gas meter': '4051',
+        'Injection today': '478',
+      },
+      current: {
+        'Oil meter': '38',
+        'Water meter': '17439',
+        'Sales gas meter': '4105',
+        'Injection today': '526',
+      },
+    );
+    expect([
+      first.rate('Oil meter', schedule).value,
+      first.rate('Water meter', schedule).value,
+      first.rate('Sales gas meter', schedule, gas: true).value,
+      first.injectionRate(schedule).value,
+      first.buybackRate(schedule).value,
+    ], [
+      3,
+      196,
+      1344,
+      1272,
+      1272
+    ]);
+    expect([
+      second.rate('Oil meter', schedule).value,
+      second.rate('Water meter', schedule).value,
+      second.rate('Sales gas meter', schedule, gas: true).value,
+      second.injectionRate(schedule).value,
+      second.buybackRate(schedule).value,
+    ], [
+      0,
+      189,
+      1296,
+      1152,
+      1152
+    ]);
   });
 }

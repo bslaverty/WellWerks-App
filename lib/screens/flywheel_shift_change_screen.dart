@@ -47,6 +47,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
   FlywheelProcessingMethod method = FlywheelProcessingMethod.ai;
   static const methodPreference = 'flywheel_photo_processing_method';
   bool aiFailed = false;
+  JobSetupWell? retryEntry;
+  bool? retryCurrent;
+  String? retryPhoto;
   String? processingStatus;
   final List<String> processingMessages = [];
   final List<String> ocrDiagnostics = [];
@@ -198,6 +201,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         if (replace == null) {
           list.add(FlywheelShiftStorage.portablePhotoPath(path)!);
         } else {
+          well.clearPhotoResults(replace, isCurrent: current);
           list[index] = FlywheelShiftStorage.portablePhotoPath(path)!;
         }
       });
@@ -238,10 +242,46 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     }
   }
 
-  Future<void> processPhotos() async {
-    final included = job!.resolvedWellEntries
-        .where((entry) => draft.forWell(entry.id).included)
-        .toList();
+  Future<bool> confirmPhotoAssignment(JobSetupWell entry, bool current,
+      String path, FlywheelOcrResult result) async {
+    final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+              title: const Text('Confirm photo assignment'),
+              content: SingleChildScrollView(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text(
+                      '${entry.name} - ${current ? 'Current' : 'Previous'} readings',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const Text(
+                      'Verify the well and reading period before applying. The photo cannot verify the period.'),
+                  if (result.displayType != null)
+                    Text('Detected display: ${result.displayType}'),
+                  if (result.wellIdentifier != null)
+                    Text('Detected well label: ${result.wellIdentifier}'),
+                  const Text('AI identification can be wrong.'),
+                  SizedBox(height: 220, child: photoImage(path)),
+                ]),
+              ),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: const Text('Do not apply')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: const Text('Confirm and apply')),
+              ],
+            ));
+    return confirmed == true;
+  }
+
+  Future<void> processPhotos(
+      {JobSetupWell? onlyEntry, bool? onlyCurrent, String? onlyPhoto}) async {
+    final included = onlyEntry != null
+        ? [onlyEntry]
+        : job!.resolvedWellEntries
+            .where((entry) => draft.forWell(entry.id).included)
+            .toList();
     if (included.isEmpty) {
       setState(() {
         processingMessages
@@ -251,7 +291,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
       return;
     }
     final missing = <String>[];
-    for (final entry in included) {
+    for (final entry in onlyPhoto == null ? included : <JobSetupWell>[]) {
       final well = draft.forWell(entry.id);
       if (well.previousPhotos.isEmpty) {
         missing.add('${entry.name}: Previous Readings photos missing');
@@ -263,6 +303,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     if (!photoProcessor.available(method)) {
       setState(() {
         aiFailed = method == FlywheelProcessingMethod.ai;
+        retryEntry = onlyEntry;
+        retryCurrent = onlyCurrent;
+        retryPhoto = onlyPhoto;
         ocrDiagnostics
           ..clear()
           ..add('Cloudflare: not attempted; App Attest: not attempted; '
@@ -283,6 +326,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     setState(() {
       processing = true;
       aiFailed = false;
+      retryEntry = onlyEntry;
+      retryCurrent = onlyCurrent;
+      retryPhoto = onlyPhoto;
       processingStatus = 'Processing with $methodName...';
       ocrDiagnostics.clear();
       ocrDiagnostics.addAll(missing);
@@ -294,74 +340,98 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
       for (final entry in included) {
         final well = draft.forWell(entry.id);
         for (final current in [false, true]) {
+          if (onlyCurrent != null && current != onlyCurrent) continue;
           final paths = current ? well.currentPhotos : well.previousPhotos;
           if (paths.isEmpty) continue;
-          final label =
-              '${entry.name}: ${current ? 'Current' : 'Previous'} Readings';
-          try {
-            final images = <List<int>>[];
-            for (final path in paths) {
+          for (var index = 0; index < paths.length; index++) {
+            final path = paths[index];
+            if (onlyPhoto != null && path != onlyPhoto) continue;
+            final label = '${entry.name}: ${current ? 'Current' : 'Previous'} '
+                'Readings, photo ${index + 1}';
+            try {
               final photo = await storage.resolvePhoto(path);
               if (photo == null || !await photo.exists()) {
                 throw const FileSystemException(
                     'Photo unavailable. Please reselect it.');
               }
-              images.add(await photo.readAsBytes());
-            }
-            final result = await photoProcessor.extract(images, selected);
-            final required = requiredReadingFields(well, current);
-            final filteredWarnings = Map<String, String>.fromEntries(
-                result.warnings.entries.where((entry) =>
-                    (current ||
-                        !flywheelTemperatureFields.contains(entry.key)) &&
-                    (required.contains(entry.key) ||
-                        entry.value ==
-                            'AI reading: operator review required')));
-            well.applyOcr(FlywheelOcrResult(result.readings, filteredWarnings),
-                isCurrent: current);
-            final values = current ? well.current : well.previous;
-            final missingFields = required
-                .where((field) => (values[field] ?? '').trim().isEmpty)
-                .toList();
-            succeeded++;
-            ocrDiagnostics.add('$label\n'
-                '${selected == FlywheelProcessingMethod.ai ? result.diagnostics : 'Cloudflare: not attempted; App Attest: not attempted; AI service: not attempted'}\n'
-                'Result method: $methodName\n'
-                'Required populated: ${required.length - missingFields.length}/${required.length}');
-            if (mounted && filteredWarnings.isNotEmpty) {
-              setState(() => processingMessages.add(
-                  '$label: ${filteredWarnings.length} reading(s) need review'));
-            }
-            if (mounted &&
-                selected == FlywheelProcessingMethod.ai &&
-                flywheelReadingFields
-                    .any((field) => !result.readings.containsKey(field))) {
-              setState(() => processingMessages.add(
-                  '$label: Missing or unreadable AI readings require manual review.'));
-            }
-          } on FileSystemException {
-            failed = true;
-            ocrDiagnostics.add('$label\n'
-                'Cloudflare: not attempted; App Attest: not attempted; '
-                'AI service: not attempted; Result method: none; photo unavailable.');
-            if (mounted) {
-              setState(() => processingMessages.add(
-                  '$label: $methodName processing failed: Photo unavailable. Please remove or replace it.'));
-            }
-          } catch (error) {
-            failed = true;
-            final reason = error is FlywheelProcessingException
-                ? error.reason
-                : error is FormatException &&
-                        selected == FlywheelProcessingMethod.ai
-                    ? 'The AI service returned an invalid response.'
-                    : 'Photo processing could not be completed.';
-            ocrDiagnostics.add('$label\n'
-                '${error is FlywheelProcessingException && error.diagnostics.isNotEmpty ? error.diagnostics : 'Cloudflare: unknown; App Attest: unknown; AI service: unknown'}\n'
-                'Result method: none');
-            if (mounted) {
-              setState(() => processingMessages
-                  .add('$label: $methodName processing failed: $reason'));
+              final result = await photoProcessor
+                  .extract([await photo.readAsBytes()], selected);
+              if (!mounted) return;
+              if (!await confirmPhotoAssignment(entry, current, path, result)) {
+                failed = true;
+                if (mounted) {
+                  setState(() => processingMessages.add(
+                      '$label: Not applied; photo assignment was not confirmed.'));
+                }
+                continue;
+              }
+              final required = requiredReadingFields(well, current);
+              final filteredWarnings = Map<String, String>.fromEntries(
+                  result.warnings.entries.where((entry) =>
+                      current ||
+                      !flywheelTemperatureFields.contains(entry.key)));
+              well.applyPhotoOcr(
+                  FlywheelOcrResult(result.readings, filteredWarnings),
+                  isCurrent: current,
+                  photo: path);
+              (current
+                  ? well.currentPhotoMethods
+                  : well.previousPhotoMethods)[path] = methodName;
+              if (selected == FlywheelProcessingMethod.ai) {
+                (current
+                        ? well.currentPhotoModels
+                        : well.previousPhotoModels)[path] =
+                    result.aiModel ?? 'unknown';
+              }
+              final values = current ? well.current : well.previous;
+              final missingFields = required
+                  .where((field) => (values[field] ?? '').trim().isEmpty)
+                  .toList();
+              succeeded++;
+              ocrDiagnostics.add('$label\n'
+                  '${selected == FlywheelProcessingMethod.ai ? result.diagnostics : 'Cloudflare: not attempted; App Attest: not attempted; AI service: not attempted'}\n'
+                  'Result method: $methodName\n'
+                  '${selected == FlywheelProcessingMethod.ai ? 'AI model: ${result.aiModel ?? 'unknown'}\n' : ''}'
+                  'Required populated: ${required.length - missingFields.length}/${required.length}');
+              if (mounted && selected == FlywheelProcessingMethod.ai) {
+                setState(() => processingMessages
+                    .add('$label: AI model: ${result.aiModel ?? 'unknown'}'));
+              }
+              if (mounted && filteredWarnings.isNotEmpty) {
+                setState(() => processingMessages.add(
+                    '$label: ${filteredWarnings.length} reading(s) need review'));
+              }
+              if (mounted &&
+                  selected == FlywheelProcessingMethod.ai &&
+                  flywheelReadingFields
+                      .any((field) => !result.readings.containsKey(field))) {
+                setState(() => processingMessages.add(
+                    '$label: Missing or unreadable AI readings require manual review.'));
+              }
+            } on FileSystemException {
+              failed = true;
+              ocrDiagnostics.add('$label\n'
+                  'Cloudflare: not attempted; App Attest: not attempted; '
+                  'AI service: not attempted; Result method: none; photo unavailable.');
+              if (mounted) {
+                setState(() => processingMessages.add(
+                    '$label: $methodName processing failed: Photo unavailable. Please remove or replace it.'));
+              }
+            } catch (error) {
+              failed = true;
+              final reason = error is FlywheelProcessingException
+                  ? error.reason
+                  : error is FormatException &&
+                          selected == FlywheelProcessingMethod.ai
+                      ? 'The AI service returned an invalid response.'
+                      : 'Photo processing could not be completed.';
+              ocrDiagnostics.add('$label\n'
+                  '${error is FlywheelProcessingException && error.diagnostics.isNotEmpty ? error.diagnostics : 'Cloudflare: unknown; App Attest: unknown; AI service: unknown'}\n'
+                  'Result method: none');
+              if (mounted) {
+                setState(() => processingMessages
+                    .add('$label: $methodName processing failed: $reason'));
+              }
             }
           }
         }
@@ -405,7 +475,8 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
   Widget field(String label, Map<String, String> values,
           {bool numeric = false,
           List<String>? extracted,
-          Map<String, String>? warnings}) =>
+          Map<String, String>? warnings,
+          Map<String, String>? photoSources}) =>
       Padding(
         padding: const EdgeInsets.only(bottom: 12),
         child: TextFormField(
@@ -427,6 +498,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
           onChanged: (value) {
             values[label] = value;
             extracted?.remove(label);
+            photoSources?.remove(label);
             warnings?.remove(label);
             save();
             if (numeric) setState(() {});
@@ -499,7 +571,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
       Wrap(spacing: 8, runSpacing: 8, children: [
         for (var index = 0; index < paths.length; index++)
           SizedBox(
-              width: 105,
+              width: 150,
               child: Column(children: [
                 InkWell(
                     key: ValueKey('${entry.id}-$period-preview-$index'),
@@ -518,7 +590,31 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                                       icon: const Icon(Icons.close))),
                             ]))),
                     child: photoImage(paths[index], thumbnail: true)),
+                Text(
+                    (current
+                                ? well.currentPhotoMethods
+                                : well.previousPhotoMethods)[paths[index]] ==
+                            null
+                        ? 'Method: unknown'
+                        : (current
+                                    ? well.currentPhotoMethods
+                                    : well
+                                        .previousPhotoMethods)[paths[index]] ==
+                                'AI'
+                            ? 'Last: AI (${(current ? well.currentPhotoModels : well.previousPhotoModels)[paths[index]] ?? 'unknown'})'
+                            : 'Last: OCR',
+                    textAlign: TextAlign.center),
                 Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  IconButton(
+                      key: ValueKey('${entry.id}-$period-process-$index'),
+                      tooltip: 'Process this photo',
+                      onPressed: picking || processing
+                          ? null
+                          : () => processPhotos(
+                              onlyEntry: entry,
+                              onlyCurrent: current,
+                              onlyPhoto: paths[index]),
+                      icon: const Icon(Icons.document_scanner)),
                   IconButton(
                       tooltip: 'Replace photo',
                       onPressed: picking || processing
@@ -531,6 +627,8 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                           ? null
                           : () {
                               setState(() {
+                                well.clearPhotoResults(paths[index],
+                                    isCurrent: current);
                                 paths.removeAt(index);
                                 processingMessages.clear();
                               });
@@ -637,6 +735,12 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         well.currentPhotos.clear();
         well.previousExtracted.clear();
         well.currentExtracted.clear();
+        well.previousPhotoSources.clear();
+        well.currentPhotoSources.clear();
+        well.previousPhotoMethods.clear();
+        well.currentPhotoMethods.clear();
+        well.previousPhotoModels.clear();
+        well.currentPhotoModels.clear();
         well.previousWarnings.clear();
         well.currentWarnings.clear();
         well.previousTime = null;
@@ -710,12 +814,18 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
             ListTile(title: Text('$name: Missing reading requires review')),
           for (final warning in warnings.entries.where((entry) =>
               required.contains(entry.key) ||
-              entry.value == 'AI reading: operator review required'))
+              entry.value == 'AI reading: operator review required' ||
+              entry.value == 'Uncertain or unreadable: review photo' ||
+              entry.value == 'Conflicting photo readings: review manually' ||
+              entry.value == 'Photo removed or unreadable: review manually'))
             ListTile(title: Text('${warning.key}: ${warning.value}')),
           for (final label in flywheelReadingFields)
             field(label, values,
                 numeric: true,
                 warnings: warnings,
+                photoSources: current
+                    ? well.currentPhotoSources
+                    : well.previousPhotoSources,
                 extracted:
                     current ? well.currentExtracted : well.previousExtracted),
         ]);
@@ -779,6 +889,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                         numeric: flywheelTemperatureFields.contains(label),
                         extracted: flywheelTemperatureFields.contains(label)
                             ? well.manualExtracted
+                            : null,
+                        photoSources: flywheelTemperatureFields.contains(label)
+                            ? well.manualPhotoSources
                             : null,
                         warnings: flywheelTemperatureFields.contains(label)
                             ? well.currentWarnings
@@ -877,8 +990,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                     SizedBox(
                         width: double.infinity,
                         child: FilledButton.icon(
-                            onPressed:
-                                processing || picking ? null : processPhotos,
+                            onPressed: processing || picking
+                                ? null
+                                : () => processPhotos(),
                             icon: const Icon(Icons.document_scanner),
                             label: const Text('Process Photos'))),
                     if (processing) ...[
@@ -902,7 +1016,10 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                                         FlywheelProcessingMethod.ai);
                                     if (mounted &&
                                         method == FlywheelProcessingMethod.ai) {
-                                      await processPhotos();
+                                      await processPhotos(
+                                          onlyEntry: retryEntry,
+                                          onlyCurrent: retryCurrent,
+                                          onlyPhoto: retryPhoto);
                                     }
                                   },
                             child: const Text('Retry with AI')),
@@ -915,7 +1032,10 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                                     if (mounted &&
                                         method ==
                                             FlywheelProcessingMethod.ocr) {
-                                      await processPhotos();
+                                      await processPhotos(
+                                          onlyEntry: retryEntry,
+                                          onlyCurrent: retryCurrent,
+                                          onlyPhoto: retryPhoto);
                                     }
                                   },
                             child: const Text('Use OCR')),

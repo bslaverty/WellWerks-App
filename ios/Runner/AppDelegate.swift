@@ -17,6 +17,7 @@ private actor FlywheelAttestedClient {
   private let keyName = "wellwerks.flywheel.appAttestKey"
   private var diagnostics = ["cloudflare": "unknown", "attest": "unknown", "ai": "not attempted"]
   private var supportsTemperatures = false
+  private var supportsEvidence = false
 
   private func failure(_ code: String) -> FlywheelClientError {
     FlywheelClientError(code: code, diagnostics: diagnostics)
@@ -44,7 +45,7 @@ private actor FlywheelAttestedClient {
 
   private func post(_ path: String, body: Data, headers: [String: String] = [:]) async throws -> (Data, Int) {
     guard let url = URL(string: base + path) else { throw URLError(.badURL) }
-    var request = URLRequest(url: url, timeoutInterval: 90)
+    var request = URLRequest(url: url, timeoutInterval: 180)
     request.httpMethod = "POST"
     request.httpBody = body
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -55,6 +56,9 @@ private actor FlywheelAttestedClient {
       diagnostics["cloudflare"] = "yes"
       if http.value(forHTTPHeaderField: "X-Flywheel-Temperatures") == "yes" {
         supportsTemperatures = true
+      }
+      if http.value(forHTTPHeaderField: "X-Flywheel-Evidence") == "yes" {
+        supportsEvidence = true
       }
       for (header, key) in [("X-Flywheel-Attest", "attest"), ("X-Flywheel-AI", "ai")] {
         if let value = http.value(forHTTPHeaderField: header),
@@ -99,6 +103,7 @@ private actor FlywheelAttestedClient {
   func extract(_ photos: [Data]) async throws -> [String: Any] {
     diagnostics = ["cloudflare": "unknown", "attest": "unknown", "ai": "not attempted"]
     supportsTemperatures = false
+    supportsEvidence = false
     do {
       return try await performExtraction(photos)
     } catch let error as FlywheelClientError {
@@ -116,25 +121,26 @@ private actor FlywheelAttestedClient {
   }
 
   private func performExtraction(_ photos: [Data]) async throws -> [String: Any] {
-    guard (1...3).contains(photos.count) else { throw failure("image") }
+    guard photos.count == 1 else { throw failure("image") }
     let images = try photos.map { data -> String in
       guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else {
         throw failure("image")
       }
-      let scale = min(1.0, 2048.0 / max(image.size.width, image.size.height))
-      let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+      let size = image.size
       let format = UIGraphicsImageRendererFormat()
       format.scale = 1
       let normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
         image.draw(in: CGRect(origin: .zero, size: size))
       }
-      guard let jpeg = normalized.jpegData(compressionQuality: 0.8) else { throw failure("image") }
-      return "data:image/jpeg;base64," + jpeg.base64EncodedString()
+      guard let png = normalized.pngData() else { throw failure("image") }
+      return "data:image/png;base64," + png.base64EncodedString()
     }
     let key = try await registeredKey()
     let nonce = try await challenge(key, purpose: "extract")
+    guard supportsEvidence else { throw failure("upgrade_required") }
     var payload: [String: Any] = ["photos": images]
     if supportsTemperatures { payload["includeTemperatures"] = true }
+    payload["includeEvidence"] = true
     let body = try JSONSerialization.data(withJSONObject: payload)
     guard body.count <= 8 * 1024 * 1024 else { throw failure("image") }
     var signed = Data("wellwerks-flywheel-extract-v1\n\(nonce)\n".utf8)

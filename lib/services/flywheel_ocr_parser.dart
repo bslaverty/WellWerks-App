@@ -18,10 +18,16 @@ class FlywheelOcrLine {
 
 class FlywheelOcrResult {
   const FlywheelOcrResult(this.readings, this.warnings,
-      {this.diagnostics = ''});
+      {this.diagnostics = '',
+      this.displayType,
+      this.wellIdentifier,
+      this.aiModel});
   final Map<String, String> readings;
   final Map<String, String> warnings;
   final String diagnostics;
+  final String? displayType;
+  final String? wellIdentifier;
+  final String? aiModel;
 }
 
 FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos,
