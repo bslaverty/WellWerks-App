@@ -259,7 +259,8 @@ void main() {
         '125.5');
     expect(processed.forWell('beta-id').current['Static pressure (flowline)'],
         '125.5');
-    expect(find.text('OCR processing successful.'), findsOneWidget);
+    expect(find.text('OCR processing partially completed. Review the errors.'),
+        findsOneWidget);
     await tester.ensureVisible(find.text('Processing Diagnostics'));
     await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(find.text('Processing Diagnostics'));
@@ -356,6 +357,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(cloud.calls, 2);
     expect(recognizer.calls, 0);
+    final afterFailure =
+        (await FlywheelShiftStorage(documentsDirectory: () async => directory)
+                .load('method-job'))
+            .forWell('well-id');
+    expect(afterFailure.staleResults, isTrue);
+    expect(afterFailure.current['Water meter'], '-12.5');
+    expect(afterFailure.manual['Choke'], '32');
+    expect(find.text('Previous results may be stale'), findsWidgets);
     expect(
         find.textContaining('AI processing failed: The service request limit'),
         findsWidgets);
@@ -423,6 +432,30 @@ void main() {
     expect(reprocessed.current['Water meter'], '-12.5');
     expect(reprocessed.previousPhotos, ['flywheel_photos/123.jpg']);
     expect(reprocessed.currentPhotos, ['flywheel_photos/123.jpg']);
+    expect(reprocessed.staleResults, isTrue);
+    await tester.scrollUntilVisible(find.text('Copy Shift Change Text'), 300);
+    await tester.tap(find.text('Copy Shift Change Text'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('Review and acknowledge stale results before copying.'),
+        findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Reviewed'), -300);
+    await tester.ensureVisible(find.text('Reviewed'));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('Reviewed'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      for (var i = 0; i < 50; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await tester.pump();
+        if (!(await FlywheelShiftStorage().load('method-job'))
+            .forWell('well-id')
+            .staleResults) {
+          return;
+        }
+      }
+      fail('Review acknowledgement was not saved');
+    });
   });
 
   testWidgets('individual photo requires assignment confirmation',

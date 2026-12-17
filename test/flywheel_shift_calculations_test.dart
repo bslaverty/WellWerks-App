@@ -110,4 +110,51 @@ void main() {
       1152
     ]);
   });
+
+  test('Build 319 reference accumulators produce the supplied rates', () {
+    final schedule =
+        FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4, 30), 5, 0);
+    final wells = [
+      FlywheelWellDraft(
+        previous: {
+          'Oil meter': '330',
+          'Water meter': '27793',
+          'Sales gas meter': '7230',
+          'Injection cumulative': '7158'
+        },
+        current: {
+          'Oil meter': '335',
+          'Water meter': '27968',
+          'Sales gas meter': '7294',
+          'Injection cumulative': '7217'
+        },
+      ),
+      FlywheelWellDraft(
+        injectionSource: 'Today Total',
+        previous: {
+          'Oil meter': '200',
+          'Water meter': '24538',
+          'Sales gas meter': '6411',
+          'Injection today': '317',
+          'Injection cumulative': '66'
+        },
+        current: {
+          'Oil meter': '206',
+          'Water meter': '24711',
+          'Sales gas meter': '6479',
+          'Injection today': '377',
+          'Injection cumulative': '66'
+        },
+      ),
+    ];
+    List<double?> rates(FlywheelWellDraft well) => [
+          well.rate('Oil meter', schedule).value,
+          well.rate('Water meter', schedule).value,
+          well.rate('Sales gas meter', schedule, gas: true).value,
+          well.injectionRate(schedule).value,
+          well.buybackRate(schedule).value,
+        ];
+    expect(rates(wells[0]), [5, 175, 1536, 1416, 1416]);
+    expect(rates(wells[1]), [6, 173, 1632, 1440, 1440]);
+  });
 }

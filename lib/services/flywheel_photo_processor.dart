@@ -47,6 +47,13 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
         'ai_service': 'The AI service could not complete the extraction.',
         'request': 'Cloudflare rejected the photo request.',
         'image': 'Photos could not be prepared, or exceed the AI limits.',
+        'image_count': 'Select one photo for AI processing.',
+        'image_decode': 'The photo format could not be decoded on this device.',
+        'image_encode': 'The photo could not be converted for AI processing.',
+        'payload_too_large':
+            'The prepared photo is too large to send while retaining readable detail.',
+        'payload_rejected':
+            'Cloudflare rejected the photo payload as too large.',
         'invalid_response': 'The AI service returned an invalid response.',
         'upgrade_required':
             'The AI service needs an approved update before safe processing.',
@@ -57,7 +64,8 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
           : 'Cloudflare: unknown; App Attest: unknown; AI service: unknown';
       throw FlywheelProcessingException(
           reasons[error.code] ?? 'AI processing is unavailable.',
-          diagnostics: diagnostic);
+          diagnostics:
+              '$diagnostic; Error code: ${reasons.containsKey(error.code) ? error.code : 'unknown'}');
     } on MissingPluginException {
       throw const FlywheelProcessingException(
           'The iOS AI processing bridge is unavailable.');
@@ -119,7 +127,44 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
           : 'unknown';
     }
 
-    return 'Cloudflare: ${status('cloudflare')}; '
+    String safeNumber(String key) {
+      final raw = value is Map ? value[key] : null;
+      return raw is String && RegExp(r'^\d{1,9}$').hasMatch(raw)
+          ? raw
+          : 'unknown';
+    }
+
+    String dimensions(String key) {
+      final raw = value is Map ? value[key] : null;
+      return raw is String && RegExp(r'^\d{1,6}x\d{1,6}$').hasMatch(raw)
+          ? raw
+          : 'unknown';
+    }
+
+    final stage = value is Map ? value['stage'] : null;
+    final safeStage = const {
+      'image preparation',
+      'key generation',
+      'registration challenge',
+      'device attestation',
+      'attestation registration',
+      'extraction challenge',
+      'assertion generation',
+      'extraction request',
+      'complete'
+    }.contains(stage)
+        ? stage
+        : 'unknown';
+    final prepared = value is Map && value['imagePreparation'] == 'ready'
+        ? 'ready'
+        : 'not completed';
+    return 'Stage: $safeStage; Image preparation: $prepared; '
+        'Original dimensions: ${dimensions('originalDimensions')}; '
+        'Processed dimensions: ${dimensions('processedDimensions')}; '
+        'Image bytes: ${safeNumber('imageBytes')}; '
+        'Payload bytes: ${safeNumber('payloadBytes')}; '
+        'Last HTTP status: ${safeNumber('httpStatus')}; '
+        'Cloudflare: ${status('cloudflare')}; '
         'App Attest: ${status('attest')}; '
         'AI service: ${status('ai')}';
   }

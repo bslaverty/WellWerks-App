@@ -397,9 +397,9 @@ Future<void> _pumpLayout(
 }
 
 void main() {
-  test('Build number is 299', () async {
+  test('Build number is 319', () async {
     final pubspec = await File('pubspec.yaml').readAsString();
-    expect(pubspec, contains('version: 1.0.1+317'));
+    expect(pubspec, contains('version: 1.0.1+319'));
   });
 
   testWidgets('Selected bypass shows built-in lead handles', (tester) async {

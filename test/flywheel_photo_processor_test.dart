@@ -149,4 +149,36 @@ void main() {
     expect(result.warnings['Oil meter'], contains('Uncertain'));
     expect(result.readings['Water meter'], '-12.5');
   });
+
+  test('image errors expose only allowlisted preparation diagnostics',
+      () async {
+    const channel = MethodChannel('wellwerks/flywheel_attest');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async {
+      throw PlatformException(code: 'payload_too_large', details: {
+        'stage': 'image preparation',
+        'originalDimensions': '4000x3000',
+        'processedDimensions': '1600x1200',
+        'payloadBytes': '8389000',
+        'httpStatus': 'sensitive',
+        'cloudflare': 'unknown',
+        'attest': 'unknown',
+        'ai': 'not attempted',
+      });
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    try {
+      await const FlywheelAttestedCloudExtractor().extract([
+        [1]
+      ]);
+      fail('Expected preparation failure');
+    } on FlywheelProcessingException catch (error) {
+      expect(error.reason, contains('too large'));
+      expect(error.diagnostics, contains('Original dimensions: 4000x3000'));
+      expect(error.diagnostics, contains('Payload bytes: 8389000'));
+      expect(error.diagnostics, contains('Error code: payload_too_large'));
+      expect(error.diagnostics, isNot(contains('sensitive')));
+    }
+  });
 }

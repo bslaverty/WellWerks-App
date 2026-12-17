@@ -71,6 +71,7 @@ class FlywheelWellDraft {
     Map<String, String>? currentPhotoMethods,
     Map<String, String>? previousPhotoModels,
     Map<String, String>? currentPhotoModels,
+    this.staleResults = false,
     this.previousTime,
     this.currentTime,
   })  : manual = manual ?? {},
@@ -115,6 +116,7 @@ class FlywheelWellDraft {
   final Map<String, String> currentPhotoModels;
   DateTime? previousTime;
   DateTime? currentTime;
+  bool staleResults;
 
   void applyOcr(FlywheelOcrResult result, {required bool isCurrent}) {
     final values = isCurrent ? current : previous;
@@ -249,6 +251,7 @@ class FlywheelWellDraft {
       currentPhotoMethods: strings(json['currentPhotoMethods']),
       previousPhotoModels: strings(json['previousPhotoModels']),
       currentPhotoModels: strings(json['currentPhotoModels']),
+      staleResults: json['staleResults'] == true,
       previousTime: DateTime.tryParse(json['previousTime'] as String? ?? ''),
       currentTime: DateTime.tryParse(json['currentTime'] as String? ?? ''),
     );
@@ -277,6 +280,7 @@ class FlywheelWellDraft {
         'currentPhotoMethods': currentPhotoMethods,
         'previousPhotoModels': previousPhotoModels,
         'currentPhotoModels': currentPhotoModels,
+        'staleResults': staleResults,
         'previousTime': previousTime?.toIso8601String(),
         'currentTime': currentTime?.toIso8601String(),
       };

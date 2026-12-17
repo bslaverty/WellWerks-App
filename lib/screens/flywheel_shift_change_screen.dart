@@ -294,14 +294,19 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     for (final entry in onlyPhoto == null ? included : <JobSetupWell>[]) {
       final well = draft.forWell(entry.id);
       if (well.previousPhotos.isEmpty) {
+        well.staleResults = true;
         missing.add('${entry.name}: Previous Readings photos missing');
       }
       if (well.currentPhotos.isEmpty) {
+        well.staleResults = true;
         missing.add('${entry.name}: Current Readings photos missing');
       }
     }
     if (!photoProcessor.available(method)) {
       setState(() {
+        for (final entry in included) {
+          draft.forWell(entry.id).staleResults = true;
+        }
         aiFailed = method == FlywheelProcessingMethod.ai;
         retryEntry = onlyEntry;
         retryCurrent = onlyCurrent;
@@ -317,12 +322,13 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               ? 'AI processing failed: AI processing is unavailable on this device.'
               : 'OCR processing failed: On-device OCR is unavailable on this device.');
       });
+      save();
       return;
     }
     final selected = method;
     final methodName = selected == FlywheelProcessingMethod.ai ? 'AI' : 'OCR';
     var succeeded = 0;
-    var failed = false;
+    var failed = missing.isNotEmpty;
     setState(() {
       processing = true;
       aiFailed = false;
@@ -359,6 +365,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               if (!mounted) return;
               if (!await confirmPhotoAssignment(entry, current, path, result)) {
                 failed = true;
+                well.staleResults = true;
                 if (mounted) {
                   setState(() => processingMessages.add(
                       '$label: Not applied; photo assignment was not confirmed.'));
@@ -410,6 +417,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               }
             } on FileSystemException {
               failed = true;
+              well.staleResults = true;
               ocrDiagnostics.add('$label\n'
                   'Cloudflare: not attempted; App Attest: not attempted; '
                   'AI service: not attempted; Result method: none; photo unavailable.');
@@ -419,6 +427,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               }
             } catch (error) {
               failed = true;
+              well.staleResults = true;
               final reason = error is FlywheelProcessingException
                   ? error.reason
                   : error is FormatException &&
@@ -427,7 +436,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                       : 'Photo processing could not be completed.';
               ocrDiagnostics.add('$label\n'
                   '${error is FlywheelProcessingException && error.diagnostics.isNotEmpty ? error.diagnostics : 'Cloudflare: unknown; App Attest: unknown; AI service: unknown'}\n'
-                  'Result method: none');
+                  'AI model: not reported; Result method: none');
               if (mounted) {
                 setState(() => processingMessages
                     .add('$label: $methodName processing failed: $reason'));
@@ -441,6 +450,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         await pendingSave;
       } catch (_) {
         failed = true;
+        for (final entry in included) {
+          draft.forWell(entry.id).staleResults = true;
+        }
         if (mounted) {
           setState(() => processingMessages.add(
               'Could not save processed readings. Keep this screen open and try again.'));
@@ -729,6 +741,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     setState(() {
       draft.referenceTime = DateTime.now();
       for (final well in draft.wells.values) {
+        well.staleResults = false;
         well.previous.clear();
         well.current.clear();
         well.previousPhotos.clear();
@@ -843,6 +856,21 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(entry.name, style: Theme.of(context).textTheme.titleLarge),
+        if (well.staleResults)
+          ListTile(
+            title: const Text('Previous results may be stale'),
+            subtitle: const Text(
+                'Photo processing failed or was not applied. Review retained readings and calculated rates before reporting.'),
+            trailing: TextButton(
+              onPressed: processing
+                  ? null
+                  : () {
+                      setState(() => well.staleResults = false);
+                      save();
+                    },
+              child: const Text('Reviewed'),
+            ),
+          ),
         SwitchListTile(
             title: const Text('Include in text update'),
             value: well.included,
@@ -866,6 +894,10 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
             ExpansionTile(
                 title: const Text('Calculated rates and review'),
                 children: [
+                  if (well.staleResults)
+                    const ListTile(
+                        title:
+                            Text('Previous calculated rates: review required')),
                   for (final rate in rates.entries)
                     ListTile(
                         title: Text(rate.key),
@@ -1002,6 +1034,9 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                           child:
                               Text(processingStatus ?? 'Preparing photos...'))
                     ],
+                    if (job!.resolvedWellEntries
+                        .any((entry) => draft.forWell(entry.id).staleResults))
+                      const Text('Previous results may be stale'),
                     for (final message in processingMessages)
                       Padding(
                           padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1071,6 +1106,16 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                         width: double.infinity,
                         child: FilledButton.icon(
                             onPressed: () async {
+                              if (job!.resolvedWellEntries.any((entry) =>
+                                  draft.forWell(entry.id).included &&
+                                  draft.forWell(entry.id).staleResults)) {
+                                final messenger = ScaffoldMessenger.of(context);
+                                messenger.removeCurrentSnackBar();
+                                messenger.showSnackBar(const SnackBar(
+                                    content: Text(
+                                        'Review and acknowledge stale results before copying.')));
+                                return;
+                              }
                               await Clipboard.setData(ClipboardData(
                                   text: buildFlywheelShiftText(
                                       job!, draft, schedule)));

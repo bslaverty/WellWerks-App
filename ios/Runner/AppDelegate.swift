@@ -11,6 +11,57 @@ private struct FlywheelClientError: Error {
   let diagnostics: [String: String]
 }
 
+enum FlywheelImageError: String, Error, Equatable {
+  case image_count, image_decode, image_encode, payload_too_large
+}
+
+enum FlywheelImagePreparer {
+  static func prepare(_ photos: [Data], diagnostics: inout [String: String],
+                      limit: Int = 8 * 1024 * 1024) throws -> Data {
+    guard photos.count == 1 else { throw FlywheelImageError.image_count }
+    guard let image = UIImage(data: photos[0]), image.size.width > 0, image.size.height > 0 else {
+      throw FlywheelImageError.image_decode
+    }
+    diagnostics["originalDimensions"] = "\(Int(image.size.width))x\(Int(image.size.height))"
+    let longest = max(image.size.width, image.size.height)
+    var dimension = min(longest, 3072)
+    let minimum = min(longest, 1600)
+    repeat {
+      let scale = dimension / longest
+      let size = CGSize(width: max(1, (image.size.width * scale).rounded()),
+                        height: max(1, (image.size.height * scale).rounded()))
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1
+      format.opaque = true
+      let normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+        image.draw(in: CGRect(origin: .zero, size: size))
+      }
+      for quality in [CGFloat(0.96), 0.90, 0.85] {
+        guard let jpeg = normalized.jpegData(compressionQuality: quality) else {
+          throw FlywheelImageError.image_encode
+        }
+        let payload: [String: Any] = [
+          "photos": ["data:image/jpeg;base64," + jpeg.base64EncodedString()],
+          "includeTemperatures": true, "includeEvidence": true
+        ]
+        guard let candidate = try? JSONSerialization.data(withJSONObject: payload) else {
+          throw FlywheelImageError.image_encode
+        }
+        diagnostics["processedDimensions"] = "\(Int(size.width))x\(Int(size.height))"
+        diagnostics["imageBytes"] = String(jpeg.count)
+        diagnostics["payloadBytes"] = String(candidate.count)
+        if candidate.count <= limit {
+          diagnostics["imagePreparation"] = "ready"
+          return candidate
+        }
+      }
+      if dimension <= minimum { break }
+      dimension = max(minimum, dimension * 0.8)
+    } while true
+    throw FlywheelImageError.payload_too_large
+  }
+}
+
 private actor FlywheelAttestedClient {
   private let service = DCAppAttestService.shared
   private let base = "https://wellwerks-ai.bslaverty.workers.dev"
@@ -36,7 +87,7 @@ private actor FlywheelAttestedClient {
     switch status {
     case 400, 415: return failure("request")
     case 401: return failure("attestation")
-    case 413: return failure("image")
+    case 413: return failure("payload_rejected")
     case 429: return failure("rate_limit")
     case 502: return failure("ai_service")
     default: return failure("service")
@@ -52,6 +103,7 @@ private actor FlywheelAttestedClient {
     for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
     let (data, response) = try await URLSession.shared.data(for: request)
     guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+    diagnostics["httpStatus"] = String(http.statusCode)
     if http.value(forHTTPHeaderField: "X-Flywheel-Worker") == "yes" {
       diagnostics["cloudflare"] = "yes"
       if http.value(forHTTPHeaderField: "X-Flywheel-Temperatures") == "yes" {
@@ -71,6 +123,7 @@ private actor FlywheelAttestedClient {
   }
 
   private func challenge(_ key: String, purpose: String) async throws -> String {
+    diagnostics["stage"] = purpose == "register" ? "registration challenge" : "extraction challenge"
     let body = try JSONSerialization.data(withJSONObject: ["keyId": key, "purpose": purpose])
     let (data, status) = try await post("/v1/app-attest/challenge", body: body)
     guard status == 200 else {
@@ -87,13 +140,16 @@ private actor FlywheelAttestedClient {
   private func registeredKey() async throws -> String {
     guard service.isSupported else { throw failure("unsupported") }
     if let key = UserDefaults.standard.string(forKey: keyName) { return key }
+    diagnostics["stage"] = "key generation"
     let key = try await service.generateKey()
     let nonce = try await challenge(key, purpose: "register")
     let hash = Data(SHA256.hash(data: Data(nonce.utf8)))
+    diagnostics["stage"] = "device attestation"
     let attestation = try await service.attestKey(key, clientDataHash: hash)
     let body = try JSONSerialization.data(withJSONObject: [
       "keyId": key, "challenge": nonce, "attestation": attestation.base64EncodedString()
     ])
+    diagnostics["stage"] = "attestation registration"
     let (data, status) = try await post("/v1/app-attest/register", body: body)
     guard status == 204 else { throw statusFailure(status, data: data) }
     UserDefaults.standard.set(key, forKey: keyName)
@@ -101,7 +157,8 @@ private actor FlywheelAttestedClient {
   }
 
   func extract(_ photos: [Data]) async throws -> [String: Any] {
-    diagnostics = ["cloudflare": "unknown", "attest": "unknown", "ai": "not attempted"]
+    diagnostics = ["cloudflare": "unknown", "attest": "unknown", "ai": "not attempted",
+                   "stage": "image preparation"]
     supportsTemperatures = false
     supportsEvidence = false
     do {
@@ -121,31 +178,20 @@ private actor FlywheelAttestedClient {
   }
 
   private func performExtraction(_ photos: [Data]) async throws -> [String: Any] {
-    guard photos.count == 1 else { throw failure("image") }
-    let images = try photos.map { data -> String in
-      guard let image = UIImage(data: data), image.size.width > 0, image.size.height > 0 else {
-        throw failure("image")
-      }
-      let size = image.size
-      let format = UIGraphicsImageRendererFormat()
-      format.scale = 1
-      let normalized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-        image.draw(in: CGRect(origin: .zero, size: size))
-      }
-      guard let png = normalized.pngData() else { throw failure("image") }
-      return "data:image/png;base64," + png.base64EncodedString()
+    let body: Data
+    do {
+      body = try FlywheelImagePreparer.prepare(photos, diagnostics: &diagnostics)
+    } catch let error as FlywheelImageError {
+      throw failure(error.rawValue)
     }
     let key = try await registeredKey()
     let nonce = try await challenge(key, purpose: "extract")
-    guard supportsEvidence else { throw failure("upgrade_required") }
-    var payload: [String: Any] = ["photos": images]
-    if supportsTemperatures { payload["includeTemperatures"] = true }
-    payload["includeEvidence"] = true
-    let body = try JSONSerialization.data(withJSONObject: payload)
-    guard body.count <= 8 * 1024 * 1024 else { throw failure("image") }
+    guard supportsEvidence && supportsTemperatures else { throw failure("upgrade_required") }
     var signed = Data("wellwerks-flywheel-extract-v1\n\(nonce)\n".utf8)
     signed.append(body)
+    diagnostics["stage"] = "assertion generation"
     let assertion = try await service.generateAssertion(key, clientDataHash: Data(SHA256.hash(data: signed)))
+    diagnostics["stage"] = "extraction request"
     let (data, status) = try await post("/v1/flywheel/extract", body: body, headers: [
       "X-App-Attest-Key": key, "X-App-Attest-Challenge": nonce,
       "X-App-Attest-Assertion": assertion.base64EncodedString()
@@ -157,6 +203,7 @@ private actor FlywheelAttestedClient {
     guard var result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
       throw failure("invalid_response")
     }
+    diagnostics["stage"] = "complete"
     result["diagnostics"] = diagnostics
     return result
   }

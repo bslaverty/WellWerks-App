@@ -37,7 +37,7 @@ does not validate App Attest or live AI extraction.
    and publishes to TestFlight. Confirm signing succeeds and inspect the
    archived app's entitlements, particularly
    `com.apple.developer.devicecheck.appattest-environment = production`.
-3. Confirm build 318 is unused before publishing and that
+3. Confirm build 319 is unused before publishing and that
    `APP_STORE_BUILD_NUMBER` does not override it in Codemagic. No OpenAI key or
    shared application authentication secret is needed in Codemagic or the
    Flutter app.
@@ -108,13 +108,17 @@ Vision OCR. Saved photos can be reprocessed and operator corrections remain.
 Processing diagnostics show only stage outcomes, model and method, not photo
 contents or credentials. AI processing requires deployment of the updated
 Worker; an older Worker is rejected rather than silently used. Photos are sent
-individually as full-resolution, orientation-normalized PNG without original
-metadata. Requests above 8 MiB are rejected rather than downscaled: use a
-smaller original or crop and verify its legibility. The operator must confirm
+individually as orientation-normalized JPEG without original metadata. The
+device limits the long edge to 3072 pixels and tries high-quality compression
+and, if needed, further resizing down to 1600 pixels to fit the 8 MiB request
+limit. Smaller originals are not enlarged. If the photo still cannot fit, the
+app reports an error. Conversion and recognition accuracy require physical
+iPhone validation. The operator must confirm
 the well and reading period for every processed photo; the model cannot verify
 the period from the screen. Conflicting readings remain flagged for manual
 review. One photo uses one quota reservation; selecting OCR remains offline.
-Manual entry remains available.
+Manual entry remains available. Failed processing marks retained results stale;
+review and acknowledge them before copying the report.
 
 The Worker tests use generated signatures and mocked attestation rather than an
 Apple-issued TestFlight attestation. TestFlight signing, the Apple trust chain,
