@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wellwerks/models/job_setup.dart';
+import 'package:wellwerks/models/production_shift.dart';
+import 'package:wellwerks/services/flywheel_ocr_parser.dart';
 import 'package:wellwerks/services/flywheel_shift_service.dart';
 import 'package:wellwerks/utils/flywheel_shift_calculations.dart';
 
@@ -111,7 +113,7 @@ void main() {
           'Gas Injection (MCF/hr) -',
           'Entry User -',
           'Comments -',
-          'Final Report -',
+          'Final Report - No',
           '',
           'METER ACCUMS',
           'Water Meter -',
@@ -134,5 +136,117 @@ void main() {
     expect(text, contains('━━━━ Beta ━━━━'));
     expect(text, contains('INJ Today - 8'));
     expect(text, isNot(contains('Page 1')));
+  });
+
+  test('manual defaults and every saved field survive reload independently',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final draft = FlywheelShiftDraft();
+    final one = draft.forWell('one');
+    one.applyManualDefaults(operatorName: ' Operator ');
+    for (final field in flywheelManualFields) {
+      if (field != 'Entry User' && field != 'Final Report') {
+        one.manual[field] = field == 'Comments' ? 'Keep text' : '0.5';
+      }
+    }
+    one.manual['H2S (ppm)'] = '0';
+    final two = draft.forWell('two');
+    two.manual['Entry User'] = 'Other';
+    two.manual['Final Report'] = 'Yes';
+    two.applyManualDefaults(operatorName: 'Operator');
+    final storage = FlywheelShiftStorage();
+    await storage.save(job.id, draft);
+    final loaded = await storage.load(job.id);
+    loaded.forWell('one').applyManualDefaults(operatorName: 'Changed');
+    expect(loaded.forWell('one').manual['Entry User'], 'Operator');
+    expect(loaded.forWell('one').manual['Final Report'], 'No');
+    expect(loaded.forWell('two').manual['Entry User'], 'Other');
+    expect(loaded.forWell('two').manual['Final Report'], 'Yes');
+    loaded.forWell('two').included = false;
+    final text = buildFlywheelShiftText(job, loaded, schedule);
+    for (final field in flywheelManualFields) {
+      expect(text, contains('$field - ${loaded.forWell('one').manual[field]}'));
+    }
+    expect(text, contains('H2S (ppm) - 0'));
+  });
+
+  test('saved production chokes migrate only for unique wells in the same job',
+      () {
+    final draft = FlywheelShiftDraft();
+    draft.forWell('two').manual['Choke'] = '0';
+    final shift = ProductionShift.empty().copyWith(
+      activeJobId: job.id,
+      wellSelectedChokes: {'Alpha': '32/64"', 'Beta': '16/64"'},
+    );
+    applyFlywheelSavedChokes(job, draft, shift);
+    expect(draft.forWell('one').manual['Choke'], '32/64"');
+    expect(draft.forWell('two').manual['Choke'], '0');
+    final other = FlywheelShiftDraft();
+    applyFlywheelSavedChokes(job, other, shift.copyWith(activeJobId: 'other'));
+    expect(other.forWell('one').manual['Choke'], isNull);
+    final ambiguous = JobSetup(id: job.id, wellEntries: const [
+      JobSetupWell(id: 'a', name: 'Alpha'),
+      JobSetupWell(id: 'b', name: 'Alpha'),
+    ]);
+    applyFlywheelSavedChokes(ambiguous, other, shift);
+    expect(other.forWell('a').manual['Choke'], isNull);
+  });
+
+  test('reference gas accumulators stay in their well and reading period',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final draft = FlywheelShiftDraft();
+    final first = draft.forWell('one');
+    final second = draft.forWell('two')..injectionSource = 'Today Total';
+    first.applyPhotoOcr(
+        const FlywheelOcrResult({
+          'Sales gas meter': '7230',
+          'Injection cumulative': '7158',
+        }, {}),
+        isCurrent: false,
+        photo: 'one-previous');
+    first.applyPhotoOcr(
+        const FlywheelOcrResult({
+          'Sales gas meter': '7294',
+          'Injection cumulative': '7217',
+        }, {}),
+        isCurrent: true,
+        photo: 'one-current');
+    second.applyPhotoOcr(
+        const FlywheelOcrResult({
+          'Sales gas meter': '6411',
+          'Injection today': '317',
+          'Injection cumulative': '66',
+        }, {}),
+        isCurrent: false,
+        photo: 'two-previous');
+    second.applyPhotoOcr(
+        const FlywheelOcrResult({
+          'Sales gas meter': '6479',
+          'Injection today': '377',
+          'Injection cumulative': '66',
+        }, {}),
+        isCurrent: true,
+        photo: 'two-current');
+    expect(first.rate('Sales gas meter', schedule, gas: true).value, 1536);
+    expect(first.injectionRate(schedule).value, 1416);
+    expect(second.rate('Sales gas meter', schedule, gas: true).value, 1632);
+    expect(second.injectionRate(schedule).value, 1440);
+    expect(second.buybackRate(schedule).value, 1440);
+    expect(second.previous['Injection cumulative'], '66');
+    expect(second.current['Injection cumulative'], '66');
+    final storage = FlywheelShiftStorage();
+    await storage.save(job.id, draft);
+    final restored = (await storage.load(job.id)).forWell('two');
+    expect(restored.injectionSource, 'Today Total');
+    expect(restored.previous['Injection today'], '317');
+    expect(restored.current['Injection today'], '377');
+    expect(restored.previous['Injection cumulative'], '66');
+    expect(restored.current['Injection cumulative'], '66');
+    expect(restored.injectionRate(schedule).value, 1440);
+    restored.injectionSource = 'Cumulative Total';
+    expect(restored.injectionRate(schedule).value, 0);
+    restored.injectionSource = 'Today Total';
+    expect(restored.injectionRate(schedule).value, 1440);
   });
 }

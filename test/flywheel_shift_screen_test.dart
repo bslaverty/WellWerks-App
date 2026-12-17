@@ -14,6 +14,8 @@ import 'package:wellwerks/services/flywheel_on_device_ocr.dart';
 import 'package:wellwerks/services/flywheel_ocr_parser.dart';
 import 'package:wellwerks/services/flywheel_photo_processor.dart';
 import 'package:wellwerks/services/job_storage_service.dart';
+import 'package:wellwerks/services/operator_profile_service.dart';
+import 'package:wellwerks/utils/flywheel_shift_calculations.dart';
 
 Future<void> confirmIfVisible(WidgetTester tester) async {
   final confirm = find.text('Confirm and apply');
@@ -107,6 +109,66 @@ void main() {
     await tester.tap(find.text('Review readings').first);
     await tester.pumpAndSettle();
     expect(find.text('Saved manual inputs'), findsOneWidget);
+  });
+
+  testWidgets('new reports retain saved manual inputs and operator defaults',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final profile = await OperatorProfileService.instance.load();
+    addTearDown(() => OperatorProfileService.instance.save(profile));
+    await OperatorProfileService.instance
+        .updateProfile(name: 'Test Operator', initials: 'TO');
+    final job = JobSetup(
+        id: 'manual-job',
+        wellEntries: const [JobSetupWell(id: 'a', name: 'Alpha')]);
+    await JobStorageService().saveActiveJob(job);
+    final storage = FlywheelShiftStorage();
+    final original = FlywheelShiftDraft();
+    final savedValues = {
+      for (final field in flywheelManualFields)
+        if (field != 'Entry User' && field != 'Final Report') field: '1.5',
+      'H2S (ppm)': '0',
+      'Comments': 'Keep this text',
+    };
+    original.forWell('a').manual.addAll(savedValues);
+    original.forWell('a').manual.remove('Final Report');
+    original.forWell('a').previous['Sales gas meter'] = '123';
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('flywheel_shift_v1_manual-job', jsonEncode(original));
+
+    await tester
+        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpAndSettle();
+    final start = find.text('Start new report');
+    await tester.ensureVisible(start);
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Start new report'));
+    await tester.pumpAndSettle();
+
+    final loaded = await storage.load('manual-job');
+    expect(loaded.forWell('a').manual['Entry User'], 'Test Operator');
+    expect(loaded.forWell('a').manual['Final Report'], 'No');
+    expect(loaded.forWell('a').manual['H2S (ppm)'], '0');
+    expect(loaded.forWell('a').previous, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    await tester
+        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpAndSettle();
+    final reopened = await storage.load('manual-job');
+    expect(reopened.forWell('a').manual['Entry User'], 'Test Operator');
+    expect(reopened.forWell('a').manual['Final Report'], 'No');
+    final report = buildFlywheelShiftText(job, reopened,
+        FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4), 5, 0));
+    for (final field in flywheelManualFields) {
+      final expected = field == 'Entry User'
+          ? 'Test Operator'
+          : field == 'Final Report'
+              ? 'No'
+              : savedValues[field];
+      expect(reopened.forWell('a').manual[field], expected);
+      expect(report, contains('$field - $expected'));
+    }
   });
 
   testWidgets('legacy active job remains compatible and well IDs persist',

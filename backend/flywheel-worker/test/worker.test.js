@@ -158,7 +158,62 @@ test('one-photo evidence request reports actual model and excludes uncertain rea
     assert.equal(data.warnings['Water meter'], 'Uncertain or unreadable: review photo');
     assert.equal(data.readings['Sales gas meter'], undefined);
     assert.equal(data.warnings['Sales gas meter'], 'Uncertain or unreadable: review photo');
+    assert.equal(data.fieldStatus['Water meter'], 'uncertain');
+    assert.equal(data.fieldStatus['Sales gas meter'], 'label_mismatch');
+    assert.equal(data.fieldStatus['Injection today'], 'missing');
     const multi = JSON.stringify({ photos: ['data:image/jpeg;base64,YQ==', 'data:image/jpeg;base64,YQ=='], includeEvidence: true });
     assert.equal((await worker.fetch(request('/v1/flywheel/extract', multi), env)).status, 400);
+  } finally { upstreamResult = null; }
+});
+
+test('gas evidence keeps production, injection and accumulator labels distinct', async () => {
+  const body = JSON.stringify({ photos: ['data:image/jpeg;base64,YQ=='], includeTemperatures: true, includeEvidence: true });
+  const evidence = Object.fromEntries(names.map(name => [name, {
+    value: null, label: null, state: 'missing',
+  }]));
+  Object.assign(evidence, {
+    'Sales gas meter': { value: '7230', label: 'Production Meter Total MCF', state: 'clear' },
+    'Injection cumulative': { value: '66', label: 'Injection Meter Total MCF', state: 'clear' },
+    'Injection today': { value: '317', label: 'Injection Meter Today Total MCF', state: 'clear' },
+    'Injection yesterday': { value: '1125', label: 'Gas Lift Meter Y-Day Total MCF', state: 'clear' },
+    'Buyback today': { value: '23', label: 'Buyback Meter Flow Rate MCF', state: 'clear' },
+  });
+  upstreamResult = { model: 'gpt-6-astra', status: 'completed', output: [
+    { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({
+      displayType: 'Production display', wellIdentifier: null, readings: evidence,
+    }) }] },
+  ] };
+  try {
+    const result = await worker.fetch(request('/v1/flywheel/extract', body), env);
+    const data = await result.json();
+    assert.equal(result.status, 200);
+    assert.match(upstreamRequest.input[0].content, /Production Meter is sales gas/);
+    assert.match(upstreamRequest.input[0].content, /Gas Lift Meter or Injection Meter is injection gas/);
+    assert.match(upstreamRequest.input[0].content, /Today Total, Y-Day Total or Flow Rate/);
+    assert.deepEqual(data.readings, {
+      'Sales gas meter': '7230', 'Injection cumulative': '66',
+      'Injection today': '317', 'Injection yesterday': '1125',
+    });
+    assert.equal(data.fieldStatus['Buyback today'], 'label_mismatch');
+    assert.equal(data.fieldStatus['Sales gas meter'], 'accepted');
+    evidence['Injection cumulative'] = { value: '7217', label: 'Gas Lift Meter Total MCF', state: 'clear' };
+    evidence['Injection today'] = { value: '-1.5', label: 'Gas Lift Meter Today Total MCF', state: 'clear' };
+    upstreamResult.output[0].content[0].text = JSON.stringify({
+      displayType: 'Production display', wellIdentifier: null, readings: evidence,
+    });
+    const lift = await (await worker.fetch(request('/v1/flywheel/extract', body), env)).json();
+    assert.equal(lift.readings['Injection cumulative'], '7217');
+    assert.equal(lift.readings['Injection today'], '-1.5');
+    evidence['Injection cumulative'] = { value: '419', label: 'Gas Lift Meter Today Total MCF', state: 'clear' };
+    evidence['Injection today'] = { value: '7217', label: 'Gas Lift Meter Total MCF', state: 'clear' };
+    evidence['Sales gas meter'] = { value: '1549', label: 'Production Meter Flow Rate MCF', state: 'clear' };
+    upstreamResult.output[0].content[0].text = JSON.stringify({
+      displayType: 'Production display', wellIdentifier: null, readings: evidence,
+    });
+    const rejected = await (await worker.fetch(request('/v1/flywheel/extract', body), env)).json();
+    for (const field of ['Sales gas meter', 'Injection cumulative', 'Injection today']) {
+      assert.equal(rejected.readings[field], undefined);
+      assert.equal(rejected.fieldStatus[field], 'label_mismatch');
+    }
   } finally { upstreamResult = null; }
 });

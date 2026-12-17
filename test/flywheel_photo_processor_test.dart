@@ -150,6 +150,34 @@ void main() {
     expect(result.readings['Water meter'], '-12.5');
   });
 
+  test('gas diagnostics distinguish missing and rejected evidence safely',
+      () async {
+    const channel = MethodChannel('wellwerks/flywheel_attest');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {
+              'readings': {'Injection today': '317'},
+              'fieldStatus': {
+                'Sales gas meter': 'label_mismatch',
+                'Injection today': 'accepted',
+                'Injection cumulative': 'missing',
+                'Injection yesterday': 'private response text',
+              }
+            });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final result = await const FlywheelAttestedCloudExtractor().extract([
+      [1]
+    ]);
+    expect(result.readings['Injection today'], '317');
+    expect(result.diagnostics,
+        contains('Sales gas meter: rejected: label mismatch'));
+    expect(
+        result.diagnostics, contains('Injection cumulative: not found by AI'));
+    expect(result.diagnostics, isNot(contains('private response text')));
+  });
+
   test('image errors expose only allowlisted preparation diagnostics',
       () async {
     const channel = MethodChannel('wellwerks/flywheel_attest');

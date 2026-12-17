@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/job_setup.dart';
+import '../models/production_shift.dart';
 import '../utils/flywheel_shift_calculations.dart';
 import 'flywheel_ocr_parser.dart';
 
@@ -74,7 +75,7 @@ class FlywheelWellDraft {
     this.staleResults = false,
     this.previousTime,
     this.currentTime,
-  })  : manual = manual ?? {},
+  })  : manual = Map.of(manual ?? {}),
         previous = previous ?? {},
         current = current ?? {},
         previousPhotos = previousPhotos ?? [],
@@ -90,7 +91,9 @@ class FlywheelWellDraft {
         previousPhotoMethods = previousPhotoMethods ?? {},
         currentPhotoMethods = currentPhotoMethods ?? {},
         previousPhotoModels = previousPhotoModels ?? {},
-        currentPhotoModels = currentPhotoModels ?? {};
+        currentPhotoModels = currentPhotoModels ?? {} {
+    this.manual.putIfAbsent('Final Report', () => 'No');
+  }
 
   bool included;
   String injectionSource;
@@ -117,6 +120,12 @@ class FlywheelWellDraft {
   DateTime? previousTime;
   DateTime? currentTime;
   bool staleResults;
+
+  void applyManualDefaults({required String operatorName}) {
+    if (operatorName.trim().isNotEmpty) {
+      manual.putIfAbsent('Entry User', () => operatorName.trim());
+    }
+  }
 
   void applyOcr(FlywheelOcrResult result, {required bool isCurrent}) {
     final values = isCurrent ? current : previous;
@@ -350,6 +359,29 @@ class FlywheelShiftDraft {
             FlywheelWellDraft.fromJson(
                 Map<String, dynamic>.from(value as Map)))),
       );
+}
+
+void applyFlywheelSavedChokes(
+    JobSetup job, FlywheelShiftDraft draft, ProductionShift shift) {
+  if (job.id.isEmpty || shift.activeJobId != job.id) return;
+  final entries = job.resolvedWellEntries;
+  for (final well in entries) {
+    final name = well.name.trim();
+    if (name.isEmpty ||
+        entries.where((entry) => entry.name.trim() == name).length != 1) {
+      continue;
+    }
+    final matches = shift.wellSelectedChokes.entries
+        .where((entry) =>
+            entry.key.trim() == name && entry.value.trim().isNotEmpty)
+        .toList();
+    if (matches.length == 1) {
+      draft
+          .forWell(well.id)
+          .manual
+          .putIfAbsent('Choke', () => matches.single.value);
+    }
+  }
 }
 
 class _FlywheelSaveQueue {

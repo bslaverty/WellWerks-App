@@ -110,8 +110,30 @@ class FlywheelAttestedCloudExtractor implements FlywheelCloudExtractor {
         ? value
         : null;
     final model = safeText(response['model']);
+    final rawStatus = response['fieldStatus'];
+    const gasFields = [
+      'Sales gas meter',
+      'Injection cumulative',
+      'Injection today',
+      'Injection yesterday',
+    ];
+    const statusLabels = {
+      'accepted': 'accepted',
+      'missing': 'not found by AI',
+      'uncertain': 'uncertain in AI response',
+      'label_mismatch': 'rejected: label mismatch',
+      'incomplete': 'incomplete AI evidence',
+    };
+    final gasStatus = <String>[];
+    if (rawStatus is Map) {
+      for (final field in gasFields) {
+        final label = statusLabels[rawStatus[field]];
+        if (label != null) gasStatus.add('$field: $label');
+      }
+    }
     return FlywheelOcrResult(readings, warnings,
-        diagnostics: _diagnostics(response['diagnostics']),
+        diagnostics: '${_diagnostics(response['diagnostics'])}'
+            '${gasStatus.isEmpty ? '' : '; AI gas evidence: ${gasStatus.join(', ')}'}',
         displayType: safeText(response['displayType']),
         wellIdentifier: safeText(response['wellIdentifier']),
         aiModel: model != null && RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(model)

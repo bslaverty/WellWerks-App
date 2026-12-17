@@ -13,6 +13,8 @@ import '../services/flywheel_on_device_ocr.dart';
 import '../services/flywheel_photo_processor.dart';
 import '../services/flywheel_ocr_parser.dart';
 import '../services/job_storage_service.dart';
+import '../services/operator_profile_service.dart';
+import '../services/production_shift_service.dart';
 import '../utils/flywheel_shift_calculations.dart';
 import '../widgets/app_header.dart';
 import 'job_management_screen.dart';
@@ -72,6 +74,14 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     final active = await jobs.loadActiveJob();
     final loaded =
         active == null ? FlywheelShiftDraft() : await storage.load(active.id);
+    final operatorName = (await OperatorProfileService.instance.load()).name;
+    if (active != null) {
+      applyFlywheelSavedChokes(
+          active, loaded, await ProductionShiftService().loadActiveShift());
+      for (final well in active.resolvedWellEntries) {
+        loaded.forWell(well.id).applyManualDefaults(operatorName: operatorName);
+      }
+    }
     final preferences = await SharedPreferences.getInstance();
     if (!mounted) return;
     setState(() {

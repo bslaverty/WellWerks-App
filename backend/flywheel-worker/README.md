@@ -1,10 +1,10 @@
 # Flywheel AI and App Attest
 
-Status: deployed to `wellwerks-ai` as version
-`41f6d404-547c-495a-b09e-a0b1c4c406e3`; **not yet validated on an iPhone**.
-The Worker no longer requires operator accounts or codes. An unauthenticated
-request returned the expected rejection and evidence-capability header; this
-does not validate App Attest or live AI extraction.
+The Build 319 service completed authenticated AI extraction on an iPhone.
+The Build 320 Worker is deployed as version
+`44e795dc-220d-44e1-ad37-6762d5064b70`; its recognition accuracy has not
+been verified on an iPhone. The Worker does not require operator accounts or
+codes.
 
 ## Apple Developer setup
 
@@ -24,8 +24,8 @@ does not validate App Attest or live AI extraction.
 4. On a Mac with current Xcode and Flutter, build and test a signed TestFlight
    IPA. Verify key registration, individual-photo
    processing, well/period confirmation, explicit OCR selection, reinstall,
-   unsupported-device behavior, exhausted quota, and reading review. Production
-   attestation and Cloudflare runtime compatibility have not been tested here.
+   unsupported-device behavior, exhausted quota, and reading review. Build
+   319 succeeded on TestFlight; Build 320 still needs signed-device testing.
 
 ## Codemagic setup
 
@@ -37,7 +37,7 @@ does not validate App Attest or live AI extraction.
    and publishes to TestFlight. Confirm signing succeeds and inspect the
    archived app's entitlements, particularly
    `com.apple.developer.devicecheck.appattest-environment = production`.
-3. Confirm build 319 is unused before publishing and that
+3. Confirm build 320 is unused before publishing and that
    `APP_STORE_BUILD_NUMBER` does not override it in Codemagic. No OpenAI key or
    shared application authentication secret is needed in Codemagic or the
    Flutter app.
@@ -106,7 +106,10 @@ Cloud failures, quota limits, unsupported App Attest, and image processing
 errors are reported without fallback; the operator can retry AI or select Apple
 Vision OCR. Saved photos can be reprocessed and operator corrections remain.
 Processing diagnostics show only stage outcomes, model and method, not photo
-contents or credentials. AI processing requires deployment of the updated
+contents or credentials. Build 320 can additionally show whether gas evidence
+was missing, uncertain, incomplete, accepted, or rejected by label validation;
+it does not log the model's labels or values. This requires the Build 320 Worker.
+AI processing requires deployment of the updated
 Worker; an older Worker is rejected rather than silently used. Photos are sent
 individually as orientation-normalized JPEG without original metadata. The
 device limits the long edge to 3072 pixels and tries high-quality compression

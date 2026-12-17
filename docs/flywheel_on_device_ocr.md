@@ -10,6 +10,15 @@ readings and enter missing values. Use the scanner icon on an individual photo
 to reprocess it. Confirm the well and reading period before applying results;
 the display alone cannot establish when a photo was taken.
 
+Manual report inputs are saved per job and well and carried into new reports.
+Entry User defaults to the saved operator name and Final Report defaults to No;
+explicit saved edits are retained. A previously selected production choke is
+imported only when the active job and a unique well name match. Other fields
+without saved values stay blank. Normal app updates retain app data; deleting
+the app can remove locally stored values. Build 320 keeps the entire photo for
+AI processing: automatic cropping and perspective correction have not been
+validated to preserve every meter label and pressure reading.
+
 The parser uses recognized text, confidence and normalized bounding boxes. It
 only accepts explicit pressure and meter labels and unambiguous numeric values
 on the same line or immediately to the right. Flowline maps to static pressure;
