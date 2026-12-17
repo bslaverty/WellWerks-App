@@ -111,6 +111,23 @@ void main() {
     expect(find.text('Saved manual inputs'), findsOneWidget);
   });
 
+  testWidgets('well settings exposes the injection reset time', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await JobStorageService().saveActiveJob(JobSetup(
+        id: 'reset-settings-job',
+        wellEntries: const [JobSetupWell(id: 'a', name: 'Alpha')]));
+    await tester
+        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, 'Well settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Alpha').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Injection meter daily reset time'), findsOneWidget);
+    expect(
+        find.text('Not set - injection rate requires review'), findsOneWidget);
+  });
+
   testWidgets('new reports retain saved manual inputs and operator defaults',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -234,6 +251,27 @@ void main() {
     await tester.ensureVisible(input);
     await tester.pumpAndSettle();
     expect(tester.widget<TextFormField>(input).initialValue, '44');
+    await tester.enterText(input, 'Today Total MCF');
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<EditableText>(
+                find.descendant(of: input, matching: find.byType(EditableText)))
+            .controller
+            .text,
+        '44');
+    expect(
+        (await storage.load('injection-job'))
+            .forWell('a')
+            .injectionReportedOverride,
+        isNull);
+    await tester.enterText(input, '-4');
+    await tester.pumpAndSettle();
+    expect(
+        (await storage.load('injection-job'))
+            .forWell('a')
+            .injectionReportedOverride,
+        isNull);
     final currentReadings = find.text('Current readings');
     await tester.ensureVisible(currentReadings);
     await tester.tap(currentReadings);
@@ -261,6 +299,127 @@ void main() {
             .forWell('a')
             .reportedInjectionMeter,
         '45');
+  });
+
+  testWidgets('copy uses current rates and numeric accumulators for each well',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await JobStorageService().saveActiveJob(JobSetup(
+        id: 'copy-job',
+        wellEntries: const [
+          JobSetupWell(id: 'a', name: 'Alpha'),
+          JobSetupWell(id: 'b', name: 'Beta')
+        ]));
+    final draft = FlywheelShiftDraft(referenceTime: DateTime(2026, 12, 14, 4));
+    draft.forWell('a')
+      ..injectionResetMinute = 360
+      ..previous['Injection today'] = '360'
+      ..current
+          .addAll({'Injection today': '419', 'Injection cumulative': '7217'});
+    draft.forWell('b')
+      ..injectionResetMinute = 360
+      ..injectionSource = 'Today Total'
+      ..previous['Injection today'] = '317'
+      ..current
+          .addAll({'Injection today': '377', 'Injection cumulative': '66'});
+    await FlywheelShiftStorage().save('copy-job', draft);
+    String? copied;
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String?;
+      }
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester
+        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpAndSettle();
+
+    Future<void> copy() async {
+      final button = find.text('Copy Shift Change Text');
+      await tester.scrollUntilVisible(button, 300,
+          scrollable: find.byType(Scrollable).first);
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    await copy();
+    var sections = copied!.split('━━━━ Beta ━━━━');
+    expect(sections.first, contains('Gas Buyback (MCF/hr) - 1416'));
+    expect(sections.first, contains('Gas Injection (MCF/hr) - 1416'));
+    expect(sections.first, contains('INJ Total - 7217'));
+    expect(sections.last, contains('Gas Buyback (MCF/hr) - 1440'));
+    expect(sections.last, contains('Gas Injection (MCF/hr) - 1440'));
+    expect(sections.last, contains('INJ Today - 377'));
+
+    final alpha = find.byKey(const ValueKey('a'));
+    await tester.scrollUntilVisible(alpha, -300);
+    final firstReview =
+        find.descendant(of: alpha, matching: find.text('Review readings'));
+    await tester.ensureVisible(firstReview);
+    await tester.tap(firstReview);
+    await tester.pumpAndSettle();
+    final current =
+        find.descendant(of: alpha, matching: find.text('Current readings'));
+    await tester.ensureVisible(current);
+    await tester.pumpAndSettle();
+    await tester.tap(current);
+    await tester.pumpAndSettle();
+    final today = find.descendant(
+        of: alpha,
+        matching: find.widgetWithText(TextFormField, 'Injection today'));
+    await tester.ensureVisible(today);
+    await tester.enterText(today, '360');
+    await tester.pumpAndSettle();
+    await copy();
+    sections = copied!.split('━━━━ Beta ━━━━');
+    expect(sections.first, contains('Gas Buyback (MCF/hr) - 0'));
+    expect(sections.first, contains('Gas Injection (MCF/hr) - 0'));
+    expect(sections.first, contains('INJ Total - 7217'));
+    expect(sections.last, contains('Gas Injection (MCF/hr) - 1440'));
+  });
+
+  testWidgets('invalid stored INJ correction is removed and flagged on load',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await JobStorageService().saveActiveJob(JobSetup(
+        id: 'invalid-inj-job',
+        wellEntries: const [JobSetupWell(id: 'a', name: 'Alpha')]));
+    final draft = FlywheelShiftDraft();
+    draft.forWell('a')
+      ..injectionSource = 'Today Total'
+      ..current['Injection today'] = '377';
+    final json = draft.toJson();
+    final wells = json['wells'] as Map<String, dynamic>;
+    (wells['a'] as Map<String, dynamic>)['injectionReportedOverride'] =
+        'Today Total MCF';
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        'flywheel_shift_v1_invalid-inj-job', jsonEncode(json));
+    await tester
+        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpAndSettle();
+    final review = find.text('Review readings');
+    await tester.scrollUntilVisible(review, 250);
+    await tester.ensureVisible(review);
+    await tester.pumpAndSettle();
+    await tester.tap(review);
+    await tester.pumpAndSettle();
+    expect(
+        find.text(
+            'Invalid saved INJ correction removed. Review the selected reading.'),
+        findsOneWidget);
+    final input =
+        find.byKey(const ValueKey('a-injection-report-Today Total-0-377'));
+    expect(tester.widget<TextFormField>(input).initialValue, '377');
+    final saved =
+        (await FlywheelShiftStorage().load('invalid-inj-job')).forWell('a');
+    expect(saved.injectionSource, 'Today Total');
+    expect(saved.injectionReportedOverride, isNull);
+    expect(saved.discardedInvalidInjectionOverride, isFalse);
   });
 
   testWidgets('injection reset must be confirmed before its rate is calculated',
@@ -535,6 +694,14 @@ void main() {
     });
     await tester.pump();
     expect(find.text('Processing with AI...'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Copy Shift Change Text'), 300);
+    expect(
+        tester
+            .widget<FilledButton>(
+                find.widgetWithText(FilledButton, 'Copy Shift Change Text'))
+            .onPressed,
+        isNull);
+    await tester.scrollUntilVisible(find.text('Processing with AI...'), -300);
     aiGate.complete();
     await tester.pump();
     await tester.runAsync(() async {

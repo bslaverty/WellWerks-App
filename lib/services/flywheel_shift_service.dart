@@ -49,12 +49,22 @@ const flywheelTemperatureFields = <String>[
   'Gas Meter Run Temp (°F)',
 ];
 
+bool isValidFlywheelInjectionOverride(String value) =>
+    RegExp(r'^(?:\d+(?:\.\d*)?|\.\d+)$').hasMatch(value) &&
+    (double.tryParse(value)?.isFinite ?? false);
+
+bool _isNumericFlywheelReading(String? value) =>
+    value != null &&
+    RegExp(r'^-?(?:\d+(?:\.\d*)?|\.\d+)$').hasMatch(value.trim()) &&
+    (double.tryParse(value.trim())?.isFinite ?? false);
+
 class FlywheelWellDraft {
   FlywheelWellDraft({
     this.included = true,
     this.injectionSource = 'Cumulative Total',
     this.injectionResetMinute,
-    this.injectionReportedOverride,
+    String? injectionReportedOverride,
+    this.discardedInvalidInjectionOverride = false,
     this.injectionResetConfirmation,
     this.buybackSource = 'Same as Injection Gas',
     this.buybackAccumSource = 'Cumulative Total',
@@ -79,7 +89,8 @@ class FlywheelWellDraft {
     this.staleResults = false,
     this.previousTime,
     this.currentTime,
-  })  : manual = Map.of(manual ?? {}),
+  })  : _injectionReportedOverride = injectionReportedOverride,
+        manual = Map.of(manual ?? {}),
         previous = previous ?? {},
         current = current ?? {},
         previousPhotos = previousPhotos ?? [],
@@ -96,13 +107,27 @@ class FlywheelWellDraft {
         currentPhotoMethods = currentPhotoMethods ?? {},
         previousPhotoModels = previousPhotoModels ?? {},
         currentPhotoModels = currentPhotoModels ?? {} {
+    if (injectionReportedOverride != null &&
+        !isValidFlywheelInjectionOverride(injectionReportedOverride)) {
+      throw ArgumentError.value(
+          injectionReportedOverride, 'injectionReportedOverride');
+    }
     this.manual.putIfAbsent('Final Report', () => 'No');
   }
 
   bool included;
   String injectionSource;
   int? injectionResetMinute;
-  String? injectionReportedOverride;
+  String? _injectionReportedOverride;
+  bool discardedInvalidInjectionOverride;
+  String? get injectionReportedOverride => _injectionReportedOverride;
+  set injectionReportedOverride(String? value) {
+    if (value != null && !isValidFlywheelInjectionOverride(value)) {
+      throw ArgumentError.value(value, 'injectionReportedOverride');
+    }
+    _injectionReportedOverride = value;
+  }
+
   String? injectionResetConfirmation;
   String buybackSource;
   String buybackAccumSource;
@@ -264,6 +289,12 @@ class FlywheelWellDraft {
         : {};
     List<String> paths(dynamic value) =>
         value is List ? value.map((e) => e.toString()).toList() : [];
+    final rawOverride = json['injectionReportedOverride'];
+    final trimmedOverride = rawOverride is String ? rawOverride.trim() : null;
+    final validOverride = trimmedOverride != null &&
+            isValidFlywheelInjectionOverride(trimmedOverride)
+        ? trimmedOverride
+        : null;
     return FlywheelWellDraft(
       included: json['included'] != false,
       injectionSource: json['injectionSource'] as String? ?? 'Cumulative Total',
@@ -272,7 +303,9 @@ class FlywheelWellDraft {
               (json['injectionResetMinute'] as int) < 1440
           ? json['injectionResetMinute'] as int
           : null,
-      injectionReportedOverride: json['injectionReportedOverride'] as String?,
+      injectionReportedOverride: validOverride,
+      discardedInvalidInjectionOverride:
+          rawOverride != null && validOverride == null,
       injectionResetConfirmation: json['injectionResetConfirmation'] as String?,
       buybackSource:
           json['buybackSource'] as String? ?? 'Same as Injection Gas',
@@ -348,8 +381,12 @@ class FlywheelWellDraft {
   String get injectionField => injectionSource == 'Today Total'
       ? 'Injection today'
       : 'Injection cumulative';
+  String? get selectedInjectionMeter =>
+      _isNumericFlywheelReading(current[injectionField])
+          ? current[injectionField]
+          : null;
   String? get reportedInjectionMeter =>
-      injectionReportedOverride ?? current[injectionField];
+      injectionReportedOverride ?? selectedInjectionMeter;
   String injectionResetSignature(FlywheelSchedule schedule) => jsonEncode([
         (previousTime ?? schedule.previous).toIso8601String(),
         (currentTime ?? schedule.current).toIso8601String(),

@@ -791,6 +791,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         well.manualExtracted.clear();
         well.manualPhotoSources.clear();
         well.injectionReportedOverride = null;
+        well.discardedInvalidInjectionOverride = false;
         well.injectionResetConfirmation = null;
         well.manual['Final Report'] = 'No';
         well.previousWarnings.clear();
@@ -944,33 +945,51 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
               key: ValueKey(
                   '${entry.id}-injection-report-${well.injectionSource}-$readingRevision-${well.current[well.injectionField] ?? ''}'),
               initialValue: well.reportedInjectionMeter ?? '',
-              keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true, signed: true),
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              autocorrect: false,
+              enableSuggestions: false,
+              inputFormatters: [
+                TextInputFormatter.withFunction((oldValue, newValue) =>
+                    newValue.text.isEmpty ||
+                            isValidFlywheelInjectionOverride(newValue.text)
+                        ? newValue
+                        : oldValue),
+              ],
               decoration: InputDecoration(
                 labelText: 'Reported INJ Meter',
                 helperText: well.injectionReportedOverride == null
-                    ? 'Source: ${well.injectionSource}'
+                    ? 'Source: ${well.injectionSource} (blank uses source)'
                     : 'Manual correction',
                 border: const OutlineInputBorder(),
               ),
               onChanged: (value) {
-                setState(() => well.injectionReportedOverride = value);
+                setState(() {
+                  well.injectionReportedOverride = value.isEmpty ? null : value;
+                  well.discardedInvalidInjectionOverride = false;
+                });
                 save();
               },
             ),
+            if (well.discardedInvalidInjectionOverride)
+              const ListTile(
+                title: Text(
+                    'Invalid saved INJ correction removed. Review the selected reading.'),
+              ),
             TextButton(
               onPressed: well.injectionReportedOverride == null
                   ? null
                   : () {
                       setState(() {
                         well.injectionReportedOverride = null;
+                        well.discardedInvalidInjectionOverride = false;
                         readingRevision++;
                       });
                       save();
                     },
               child: const Text('Restore selected extracted INJ Meter'),
             ),
-            if ((well.current[well.injectionField] ?? '').trim().isEmpty)
+            if (well.selectedInjectionMeter == null)
               ListTile(
                 title: Text(
                     '${well.injectionSource} INJ accumulator missing: review manually'),
@@ -1089,11 +1108,20 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                         onTap: chooseMinute),
                     Text(
                         'Report: ${DateFormat('MM/dd/yyyy h:mm a').format(schedule.report)}'),
-                    TextButton.icon(
-                        onPressed:
-                            processing || picking ? null : startNewReport,
-                        icon: const Icon(Icons.note_add_outlined),
-                        label: const Text('Start new report')),
+                    Row(children: [
+                      Expanded(
+                          child: TextButton.icon(
+                              onPressed:
+                                  processing || picking ? null : startNewReport,
+                              icon: const Icon(Icons.note_add_outlined),
+                              label: const Text('Start new report'))),
+                      Expanded(
+                          child: TextButton.icon(
+                              onPressed:
+                                  processing || picking ? null : openSettings,
+                              icon: const Icon(Icons.settings),
+                              label: const Text('Well settings'))),
+                    ]),
                     if (!widget.extractor.available)
                       const Padding(
                           padding: EdgeInsets.symmetric(vertical: 12),
@@ -1202,27 +1230,30 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                     SizedBox(
                         width: double.infinity,
                         child: FilledButton.icon(
-                            onPressed: () async {
-                              if (job!.resolvedWellEntries.any((entry) =>
-                                  draft.forWell(entry.id).included &&
-                                  draft.forWell(entry.id).staleResults)) {
-                                final messenger = ScaffoldMessenger.of(context);
-                                messenger.removeCurrentSnackBar();
-                                messenger.showSnackBar(const SnackBar(
-                                    content: Text(
-                                        'Review and acknowledge stale results before copying.')));
-                                return;
-                              }
-                              await Clipboard.setData(ClipboardData(
-                                  text: buildFlywheelShiftText(
-                                      job!, draft, schedule)));
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
-                                        content:
-                                            Text('Shift change text copied')));
-                              }
-                            },
+                            onPressed: processing || picking
+                                ? null
+                                : () async {
+                                    if (job!.resolvedWellEntries.any((entry) =>
+                                        draft.forWell(entry.id).included &&
+                                        draft.forWell(entry.id).staleResults)) {
+                                      final messenger =
+                                          ScaffoldMessenger.of(context);
+                                      messenger.removeCurrentSnackBar();
+                                      messenger.showSnackBar(const SnackBar(
+                                          content: Text(
+                                              'Review and acknowledge stale results before copying.')));
+                                      return;
+                                    }
+                                    await Clipboard.setData(ClipboardData(
+                                        text: buildFlywheelShiftText(
+                                            job!, draft, schedule)));
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(const SnackBar(
+                                              content: Text(
+                                                  'Shift change text copied')));
+                                    }
+                                  },
                             icon: const Icon(Icons.copy),
                             label: const Text('Copy Shift Change Text'))),
                     const SizedBox(height: 24),

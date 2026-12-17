@@ -316,6 +316,47 @@ void main() {
   });
 
   test(
+      'invalid saved injection corrections are cleared without changing source',
+      () {
+    for (final invalid in [
+      'Today Total MCF',
+      'Cumulative Total',
+      '-1',
+      '',
+      'NaN'
+    ]) {
+      final restored = FlywheelWellDraft.fromJson({
+        'injectionSource': 'Today Total',
+        'injectionReportedOverride': invalid,
+        'current': {'Injection today': '377', 'Injection cumulative': '66'}
+      });
+      expect(restored.injectionSource, 'Today Total');
+      expect(restored.injectionReportedOverride, isNull);
+      expect(restored.discardedInvalidInjectionOverride, isTrue);
+      expect(restored.reportedInjectionMeter, '377');
+      expect(restored.toJson()['injectionReportedOverride'], isNull);
+    }
+    final zero = FlywheelWellDraft.fromJson({
+      'injectionReportedOverride': '0',
+      'current': {'Injection cumulative': '7217'}
+    });
+    expect(zero.injectionReportedOverride, '0');
+    expect(zero.reportedInjectionMeter, '0');
+    expect(zero.discardedInvalidInjectionOverride, isFalse);
+    for (final value in ['.5', '0.', ' 0.5 ']) {
+      final restored =
+          FlywheelWellDraft.fromJson({'injectionReportedOverride': value});
+      expect(restored.injectionReportedOverride, value.trim());
+      expect(restored.discardedInvalidInjectionOverride, isFalse);
+    }
+    expect(() => zero.injectionReportedOverride = 'Today Total MCF',
+        throwsArgumentError);
+    zero.injectionReportedOverride = null;
+    zero.current['Injection cumulative'] = 'Cumulative Total';
+    expect(zero.reportedInjectionMeter, isNull);
+  });
+
+  test(
       'injection reset confirmation is bound to the reviewed readings and times',
       () {
     final resetSchedule = FlywheelSchedule(DateTime.utc(2026, 12, 15, 7),

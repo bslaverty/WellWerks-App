@@ -19,19 +19,21 @@ the app can remove locally stored values. Build 320 keeps the entire photo for
 AI processing: automatic cropping and perspective correction have not been
 validated to preserve every meter label and pressure reading.
 
-For each well, set the injection meter's actual local daily reset time in Well
-settings. Until it is set, the injection rate requires review. Injection uses Today
-readings; when the selected reading times cross one scheduled reset, review the
-Yesterday reading and confirm that the reset occurred. Changing the readings,
+For each well, set the injection meter's actual local daily reset time using
+Well settings. Until it is set, the injection rate requires review. Injection
+uses Today readings; when the selected reading times cross one scheduled reset,
+review the Yesterday reading and confirm that the reset occurred. Changing the readings,
 times or reset setting requires a new confirmation. Unexpected decreases,
 missing readings, ambiguous times and multiple resets do not produce an
 injection rate.
 
 The existing per-well Injection Gas Accum Source setting controls only the
-reported INJ accumulator, not the injection rate. Review and, if necessary, correct the reported
-value; restore returns to the selected source. Starting a new report clears
-that correction and previous readings, resets Final Report to No, and retains
-the other saved manual inputs and well settings.
+reported INJ accumulator, not the injection rate. Review and, if necessary,
+correct the reported value with a nonnegative number; restore returns to the
+selected source. Invalid saved corrections are removed and flagged for review.
+Starting a new report clears that correction and previous readings, resets
+Final Report to No, and retains the other saved manual inputs and well settings.
+Copying is unavailable while photos are being selected or processed.
 
 The parser uses recognized text, confidence and normalized bounding boxes. It
 only accepts explicit pressure and meter labels and unambiguous numeric values
