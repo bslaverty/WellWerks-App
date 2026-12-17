@@ -25,6 +25,7 @@ class RunnerTests: XCTestCase {
       let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
       XCTAssertEqual(payload["includeEvidence"] as? Bool, true)
       XCTAssertEqual(payload["includeTemperatures"] as? Bool, true)
+      XCTAssertEqual(payload["includeInjectionFlow"] as? Bool, true)
       let photos = try XCTUnwrap(payload["photos"] as? [String])
       XCTAssertEqual(photos.count, 1)
       XCTAssertTrue(photos[0].hasPrefix("data:image/jpeg;base64,"))

@@ -503,7 +503,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         padding: const EdgeInsets.only(bottom: 12),
         child: TextFormField(
           key: ValueKey(
-              '${identityHashCode(values)}-$label-${numeric ? readingRevision : 0}'),
+              '${identityHashCode(values)}-$label-${numeric || label == 'Final Report' ? readingRevision : 0}'),
           initialValue: values[label] ?? '',
           keyboardType: numeric
               ? const TextInputType.numberWithOptions(
@@ -663,12 +663,36 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
     ]);
   }
 
-  Widget settings(
-          JobSetupWell entry, FlywheelWellDraft well, VoidCallback refresh) =>
+  Widget settings(BuildContext sheetContext, JobSetupWell entry,
+          FlywheelWellDraft well, VoidCallback refresh) =>
       ExpansionTile(
         title: Text(entry.name),
         childrenPadding: const EdgeInsets.all(12),
         children: [
+          ListTile(
+            title: const Text('Injection meter daily reset time'),
+            subtitle: Text(well.injectionResetMinute == null
+                ? 'Not set - injection rate requires review'
+                : TimeOfDay(
+                        hour: well.injectionResetMinute! ~/ 60,
+                        minute: well.injectionResetMinute! % 60)
+                    .format(context)),
+            trailing: const Icon(Icons.schedule),
+            onTap: () async {
+              final existing = well.injectionResetMinute;
+              final selected = await showTimePicker(
+                  context: context,
+                  initialTime: existing == null
+                      ? TimeOfDay.now()
+                      : TimeOfDay(hour: existing ~/ 60, minute: existing % 60),
+                  helpText: 'Injection meter daily reset time');
+              if (!mounted || !sheetContext.mounted || selected == null) return;
+              setState(() => well.injectionResetMinute =
+                  selected.hour * 60 + selected.minute);
+              refresh();
+              save();
+            },
+          ),
           dropdown('Injection Gas Accum Source', well.injectionSource,
               ['Cumulative Total', 'Today Total'], (value) {
             well.injectionSource = value;
@@ -725,7 +749,7 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
                   Expanded(
                       child: ListView(children: [
                     for (final entry in job!.resolvedWellEntries)
-                      settings(entry, draft.forWell(entry.id),
+                      settings(sheetContext, entry, draft.forWell(entry.id),
                           () => updateSheet(() {}))
                   ])),
                 ])),
@@ -764,11 +788,23 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         well.currentPhotoMethods.clear();
         well.previousPhotoModels.clear();
         well.currentPhotoModels.clear();
+        well.manualExtracted.clear();
+        well.manualPhotoSources.clear();
+        well.injectionReportedOverride = null;
+        well.injectionResetConfirmation = null;
+        well.manual['Final Report'] = 'No';
         well.previousWarnings.clear();
         well.currentWarnings.clear();
         well.previousTime = null;
         well.currentTime = null;
       }
+      processingMessages.clear();
+      ocrDiagnostics.clear();
+      processingStatus = null;
+      aiFailed = false;
+      retryEntry = null;
+      retryCurrent = null;
+      retryPhoto = null;
       readingRevision++;
     });
     save();
@@ -782,11 +818,14 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
         previous.day != currentTime.day;
     return {
       'Oil meter',
+      'Injection today',
+      if (current) well.injectionField,
+      if (current &&
+          well.injectionRate(schedule).warning ==
+              'Injection reset requires Yesterday reading and review')
+        'Injection yesterday',
       'Water meter',
       'Sales gas meter',
-      well.injectionField,
-      if (current && crossedDay && well.injectionSource == 'Today Total')
-        'Injection yesterday',
       if (well.buybackSource == 'Separate Buyback Meter') well.buybackField,
       if (current &&
           crossedDay &&
@@ -901,6 +940,54 @@ class _FlywheelShiftChangeScreenState extends State<FlywheelShiftChangeScreen> {
           children: [
             readingGroup(well, false),
             readingGroup(well, true),
+            TextFormField(
+              key: ValueKey(
+                  '${entry.id}-injection-report-${well.injectionSource}-$readingRevision-${well.current[well.injectionField] ?? ''}'),
+              initialValue: well.reportedInjectionMeter ?? '',
+              keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true, signed: true),
+              decoration: InputDecoration(
+                labelText: 'Reported INJ Meter',
+                helperText: well.injectionReportedOverride == null
+                    ? 'Source: ${well.injectionSource}'
+                    : 'Manual correction',
+                border: const OutlineInputBorder(),
+              ),
+              onChanged: (value) {
+                setState(() => well.injectionReportedOverride = value);
+                save();
+              },
+            ),
+            TextButton(
+              onPressed: well.injectionReportedOverride == null
+                  ? null
+                  : () {
+                      setState(() {
+                        well.injectionReportedOverride = null;
+                        readingRevision++;
+                      });
+                      save();
+                    },
+              child: const Text('Restore selected extracted INJ Meter'),
+            ),
+            if ((well.current[well.injectionField] ?? '').trim().isEmpty)
+              ListTile(
+                title: Text(
+                    '${well.injectionSource} INJ accumulator missing: review manually'),
+              ),
+            if (well.injectionRate(schedule).warning ==
+                    'Confirm the injection meter reset occurred' ||
+                well.injectionResetIsConfirmed(schedule))
+              CheckboxListTile(
+                title: const Text('Confirm injection meter reset occurred'),
+                value: well.injectionResetIsConfirmed(schedule),
+                onChanged: (value) {
+                  setState(() => well.injectionResetConfirmation = value == true
+                      ? well.injectionResetSignature(schedule)
+                      : null);
+                  save();
+                },
+              ),
             ExpansionTile(
                 title: const Text('Calculated rates and review'),
                 children: [

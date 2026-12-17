@@ -178,6 +178,7 @@ test('gas evidence keeps production, injection and accumulator labels distinct',
     'Injection yesterday': { value: '1125', label: 'Gas Lift Meter Y-Day Total MCF', state: 'clear' },
     'Buyback today': { value: '23', label: 'Buyback Meter Flow Rate MCF', state: 'clear' },
   });
+
   upstreamResult = { model: 'gpt-6-astra', status: 'completed', output: [
     { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({
       displayType: 'Production display', wellIdentifier: null, readings: evidence,
@@ -215,5 +216,47 @@ test('gas evidence keeps production, injection and accumulator labels distinct',
       assert.equal(rejected.readings[field], undefined);
       assert.equal(rejected.fieldStatus[field], 'label_mismatch');
     }
+  } finally { upstreamResult = null; }
+});
+
+test('opt-in injection evidence separates flow rate and all accumulator rows', async () => {
+  const body = JSON.stringify({ photos: ['data:image/jpeg;base64,YQ=='], includeTemperatures: true, includeEvidence: true, includeInjectionFlow: true });
+  const allFields = [...names, 'Injection flow rate'];
+  const evidence = Object.fromEntries(allFields.map(name => [name, {
+    value: null, label: null, state: 'missing',
+  }]));
+  Object.assign(evidence, {
+    'Injection cumulative': { value: '335', label: 'Injection Meter Total MCF', state: 'clear' },
+    'Injection today': { value: '35', label: 'Gas Lift Meter Today Total MCF', state: 'clear' },
+    'Injection yesterday': { value: '95', label: 'Gas Lift Meter Y-Day Total MCF', state: 'clear' },
+    'Injection flow rate': { value: '-1.5', label: 'Gas Lift Meter Flow Rate MCF', state: 'clear' },
+  });
+  upstreamResult = { model: 'gpt-6-astra', status: 'completed', output: [
+    { type: 'message', content: [{ type: 'output_text', text: JSON.stringify({
+      displayType: 'Production display', wellIdentifier: null, readings: evidence,
+    }) }] },
+  ] };
+  try {
+    const result = await worker.fetch(request('/v1/flywheel/extract', body), env);
+    const data = await result.json();
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('X-Flywheel-Injection-Flow'), 'yes');
+    assert.deepEqual(data.readings, {
+      'Injection cumulative': '335', 'Injection today': '35',
+      'Injection yesterday': '95', 'Injection flow rate': '-1.5',
+    });
+    evidence['Injection today'] = { value: '335', label: 'Injection Meter Total MCF', state: 'clear' };
+    evidence['Injection cumulative'] = { value: '35', label: 'Injection Meter Today Total MCF', state: 'clear' };
+    evidence['Injection flow rate'] = { value: '95', label: 'Injection Meter Y-Day Total MCF', state: 'clear' };
+    upstreamResult.output[0].content[0].text = JSON.stringify({
+      displayType: 'Production display', wellIdentifier: null, readings: evidence,
+    });
+    const rejected = await (await worker.fetch(request('/v1/flywheel/extract', body), env)).json();
+    for (const field of ['Injection cumulative', 'Injection today', 'Injection flow rate']) {
+      assert.equal(rejected.readings[field], undefined);
+      assert.equal(rejected.fieldStatus[field], 'label_mismatch');
+    }
+    const invalid = JSON.stringify({ photos: ['data:image/jpeg;base64,YQ=='], includeInjectionFlow: true });
+    assert.equal((await worker.fetch(request('/v1/flywheel/extract', invalid), env)).status, 400);
   } finally { upstreamResult = null; }
 });

@@ -166,6 +166,7 @@ void main() {
                 'Injection yesterday': 'private response text',
               }
             });
+
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     final result = await const FlywheelAttestedCloudExtractor().extract([
       [1]
@@ -176,6 +177,32 @@ void main() {
     expect(
         result.diagnostics, contains('Injection cumulative: not found by AI'));
     expect(result.diagnostics, isNot(contains('private response text')));
+  });
+
+  test('AI response keeps the four injection readings separate', () async {
+    const channel = MethodChannel('wellwerks/flywheel_attest');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {
+              'readings': {
+                'Injection cumulative': '206',
+                'Injection today': '44',
+                'Injection yesterday': '120',
+                'Injection flow rate': '-1.5'
+              }
+            });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final result = await const FlywheelAttestedCloudExtractor().extract([
+      [1]
+    ]);
+    expect(result.readings, {
+      'Injection cumulative': '206',
+      'Injection today': '44',
+      'Injection yesterday': '120',
+      'Injection flow rate': '-1.5'
+    });
   });
 
   test('image errors expose only allowlisted preparation diagnostics',

@@ -130,6 +130,59 @@ void main() {
     expect(result.readings, isNot(contains('Injection cumulative')));
   });
 
+  test('injection OCR separates flow, today, yesterday and cumulative rows',
+      () {
+    final result = parseFlywheelOcr([
+      [
+        line('Production Meter', .52, left: .16, width: .15),
+        line('Gas Lift Meter', .52, left: .57, width: .15),
+        line('Flow Rate MCF', .58, left: .01, width: .12),
+        line('Today Total MCF', .66, left: .01, width: .12),
+        line('Y-Day Total MCF', .74, left: .01, width: .12),
+        line('Total MCF', .82, left: .01, width: .12),
+        line('161', .58, left: .61, width: .07),
+        line('38', .66, left: .61, width: .07),
+        line('120', .74, left: .61, width: .07),
+        line('200', .82, left: .61, width: .07),
+      ]
+    ]);
+    expect(result.readings['Injection flow rate'], '161');
+    expect(result.readings['Injection today'], '38');
+    expect(result.readings['Injection yesterday'], '120');
+    expect(result.readings['Injection cumulative'], '200');
+  });
+
+  test('normalized OCR requires injection and row anchors for flow rate', () {
+    FlywheelOcrLine box(String text, double x, double y) => FlywheelOcrLine(
+        text: text,
+        left: x - .015,
+        top: y - .005,
+        width: .03,
+        height: .01,
+        confidence: .99);
+    final lines = [
+      box('Production Meter', .225, .635),
+      box('Injection Meter', .455, .635),
+      box('Flow Rate', .16, .665),
+      box('Today Total', .16, .705),
+      box('Y-Day Total', .16, .745),
+      box('Total', .16, .785),
+      box('161', .455, .665),
+      box('38', .455, .705),
+      box('120', .455, .745),
+      box('200', .455, .785),
+    ];
+    final result = parseFlywheelOcr([lines], normalizedDisplay: true);
+    expect(result.readings['Injection flow rate'], '161');
+    expect(result.readings['Injection today'], '38');
+    expect(result.readings['Injection yesterday'], '120');
+    expect(result.readings['Injection cumulative'], '200');
+    final missingHeading = parseFlywheelOcr(
+        [lines.where((line) => line.text != 'Injection Meter').toList()],
+        normalizedDisplay: true);
+    expect(missingHeading.readings['Injection flow rate'], isNull);
+  });
+
   test('identical OCR passes do not conflict', () async {
     const channel = MethodChannel('wellwerks/flywheel_vision');
     final messenger =
@@ -366,6 +419,7 @@ void main() {
       ],
     ]);
     expect(result.readings, {
+      'Injection flow rate': '99',
       'Injection today': '-12.5',
       'Injection yesterday': '40',
       'Injection cumulative': '125',
@@ -392,7 +446,8 @@ void main() {
         {'Sales gas meter': '4638', 'Injection cumulative': '4785'});
   });
 
-  test('matches total rows to separate meter columns and ignores flow rate',
+  test(
+      'matches total rows to separate meter columns and extracts injection flow rate',
       () {
     final result = parseFlywheelOcr([
       [
@@ -406,8 +461,11 @@ void main() {
         line('4785', .25, left: .75, width: .08),
       ]
     ]);
-    expect(result.readings,
-        {'Sales gas meter': '4638', 'Injection cumulative': '4785'});
+    expect(result.readings, {
+      'Sales gas meter': '4638',
+      'Injection cumulative': '4785',
+      'Injection flow rate': '800'
+    });
   });
 
   test('conflicting Vision passes are flagged and diagnostics retain errors',
@@ -497,7 +555,7 @@ void main() {
         ];
     final schedule =
         FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4), 5, 10);
-    final first = FlywheelWellDraft();
+    final first = FlywheelWellDraft(injectionResetMinute: 360);
     first.applyOcr(
         parseFlywheelOcr(photos(
             water: '19763', oil: '153', sales: '4582', injection: '4732')),
@@ -515,13 +573,14 @@ void main() {
     expect(first.rate('Water meter', schedule).value, 196);
     expect(first.rate('Oil meter', schedule).value, 3);
     expect(first.rate('Sales gas meter', schedule, gas: true).value, 1344);
-    expect(first.injectionRate(schedule).value, 1272);
-    expect(first.buybackRate(schedule).value, 1272);
+    expect(first.injectionRate(schedule).value, isNull);
+    expect(first.buybackRate(schedule).value, isNull);
     expect(first.current['Static pressure (flowline)'], '113');
     expect(first.current['Casing pressure'], '292');
     expect(first.current['Tubing pressure'], '2157');
 
-    final second = FlywheelWellDraft(injectionSource: 'Today Total');
+    final second = FlywheelWellDraft(
+        injectionSource: 'Today Total', injectionResetMinute: 360);
     second.applyOcr(
         parseFlywheelOcr(photos(
             water: '17250',
@@ -606,13 +665,17 @@ void main() {
         'Low-confidence meter identification');
   });
 
-  test('each well calculates from its selected OCR accumulation source', () {
+  test('each well calculates from Today independently of its reported source',
+      () {
     final schedule =
         FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4), 5, 10);
     final first = FlywheelWellDraft(
-        injectionSource: 'Today Total', buybackSource: 'Same as Injection Gas');
+        injectionSource: 'Today Total',
+        buybackSource: 'Same as Injection Gas',
+        injectionResetMinute: 360);
     final second = FlywheelWellDraft(
         injectionSource: 'Cumulative Total',
+        injectionResetMinute: 360,
         buybackSource: 'Separate Buyback Meter',
         buybackAccumSource: 'Today Total');
     const previous = FlywheelOcrResult({
@@ -631,7 +694,7 @@ void main() {
     }
     expect(first.injectionRate(schedule).value, 48);
     expect(first.buybackRate(schedule).value, 48);
-    expect(second.injectionRate(schedule).value, 120);
+    expect(second.injectionRate(schedule).value, 48);
     expect(second.buybackRate(schedule).value, 72);
   });
 

@@ -9,6 +9,7 @@ const fields = [
   'Buyback today', 'Buyback yesterday',
 ];
 const temperatureFields = ['Wellhead Temp (°F)', 'Separator Fluid Temp (°F)', 'Gas Meter Run Temp (°F)'];
+const injectionFlowFields = ['Injection flow rate'];
 const maxBytes = 8 * 1024 * 1024;
 const makeResponse = (status, data, diagnostics) => Response.json(data, {
   status,
@@ -17,6 +18,7 @@ const makeResponse = (status, data, diagnostics) => Response.json(data, {
     'X-Flywheel-Worker': 'yes',
     'X-Flywheel-Temperatures': 'yes',
     'X-Flywheel-Evidence': 'yes',
+    'X-Flywheel-Injection-Flow': 'yes',
     'X-Flywheel-Attest': diagnostics.attest,
     'X-Flywheel-AI': diagnostics.ai,
   },
@@ -80,6 +82,10 @@ Read tubing, casing and static flowline pressures only from their corresponding 
 const modelName = value => typeof value === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(value) ? value : null;
 function supportsReading(field, label) {
   const text = label.toLowerCase();
+  if (field === 'Injection flow rate') {
+    return /\b(?:injection|inj|gas[\s-]*lift)\b/.test(text) && /\b(?:flow\s*rate|rate)\b/.test(text) &&
+      !/\b(?:today|tday|yesterday|y[\s-]*day|total|cumulative)\b/.test(text);
+  }
   if (/\b(?:flow\s*rate|rate|per\s*hour)\b|\/\s*(?:hr|hour|min|day)/.test(text)) return false;
   const today = /\b(?:today|tday)\b/.test(text);
   const yesterday = /\b(?:yesterday|y[\s-]*day)\b/.test(text);
@@ -149,15 +155,20 @@ export default {
       if (auth.status !== 204) return response(503, { error: 'Authentication unavailable' });
       if (path === '/v1/app-attest/register') return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Flywheel-Worker': 'yes' } });
       diagnostics.attest = 'yes';
-      if (!payload || !Object.keys(payload).every(key => ['photos', 'includeTemperatures', 'includeEvidence'].includes(key)) ||
+      if (!payload || !Object.keys(payload).every(key => ['photos', 'includeTemperatures', 'includeEvidence', 'includeInjectionFlow'].includes(key)) ||
           (Object.hasOwn(payload, 'includeTemperatures') && payload.includeTemperatures !== true) ||
           (Object.hasOwn(payload, 'includeEvidence') && payload.includeEvidence !== true) ||
+          (Object.hasOwn(payload, 'includeInjectionFlow') && (payload.includeInjectionFlow !== true || !payload.includeEvidence)) ||
           (payload.includeEvidence && payload.photos?.length !== 1) ||
           !Array.isArray(payload.photos) || payload.photos.length < 1 || payload.photos.length > 3 ||
           payload.photos.some(photo => typeof photo !== 'string' || !/^data:image\/(?:jpeg|png|webp);base64,(?=[A-Za-z0-9+/])(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(photo))) {
         return response(400, { error: 'Expected one to three base64 JPEG, PNG or WebP data URLs' });
       }
-      const selectedFields = payload.includeTemperatures ? [...fields, ...temperatureFields] : fields;
+      const selectedFields = [
+        ...fields,
+        ...(payload.includeTemperatures ? temperatureFields : []),
+        ...(payload.includeInjectionFlow ? injectionFlowFields : []),
+      ];
       const quota = env.FLYWHEEL_QUOTA.get(env.FLYWHEEL_QUOTA.idFromName('global'));
       const reservation = await quota.fetch('https://quota.internal/', { method: 'POST' });
       if (reservation.status === 429) return response(429, { error: 'Daily usage limit reached' });
@@ -170,7 +181,9 @@ export default {
         signal: AbortSignal.timeout(120000),
         body: JSON.stringify({
           model: selectedModel, store: false, max_output_tokens: 5000,
-          input: [{ role: 'system', content: payload.includeEvidence ? prompt :
+          input: [{ role: 'system', content: payload.includeInjectionFlow
+            ? `${prompt}\nFor the Gas Lift Meter or Injection Meter, extract the separately labeled Flow Rate, Today Total, Y-Day Total and cumulative Total into Injection flow rate, Injection today, Injection yesterday and Injection cumulative respectively. Never substitute one row for another.`
+            : payload.includeEvidence ? prompt :
             `${prompt}\nFor this legacy response, return only numeric strings or null in the supplied schema.` }, { role: 'user', content: [
             { type: 'input_text', text: 'Extract visible Flywheel readings for operator review.' },
             ...payload.photos.map(image_url => ({ type: 'input_image', image_url, detail: selectedModel === 'gpt-6-astra' ? 'original' : 'high' })),

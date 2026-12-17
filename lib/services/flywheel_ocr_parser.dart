@@ -143,6 +143,20 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos,
       collect('Injection cumulative', columns['injection']!,
           rowPositions['total']!, .055, .014);
       collect('Oil meter', columns['oil']!, rowPositions['total']!, .055, .014);
+      final injectionAnchored = lines.any((line) =>
+          line.confidence >= .8 &&
+          meterNames['injection']!.hasMatch(line.text) &&
+          (centerX(line) - columns['injection']!).abs() < .085 &&
+          centerY(line) > .59 &&
+          centerY(line) < .68);
+      final rateAnchored = lines.any((line) =>
+          line.confidence >= .8 &&
+          rate.hasMatch(line.text) &&
+          (centerY(line) - rowPositions['rate']!).abs() < .018);
+      if (injectionAnchored && rateAnchored) {
+        collect('Injection flow rate', columns['injection']!,
+            rowPositions['rate']!, .055, .014);
+      }
       collect(
           'Water meter', columns['water']!, rowPositions['total']!, .055, .014);
       continue;
@@ -224,7 +238,8 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos,
         headers.entries.where((entry) => entry.value.length == 1).toList();
     if (activeHeaders.length > 1) {
       for (final row in lines) {
-        if (rate.hasMatch(row.text) ||
+        final isRate = rate.hasMatch(row.text);
+        if (!isRate &&
             !RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(row.text)) {
           continue;
         }
@@ -233,10 +248,20 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos,
         if (today && yesterday) continue;
         for (final header in activeHeaders) {
           final meter = header.key;
+          if (isRate &&
+              (meter != 'injection' ||
+                  today ||
+                  yesterday ||
+                  RegExp(r'\bTOTAL\b', caseSensitive: false)
+                      .hasMatch(row.text))) {
+            continue;
+          }
           final heading = header.value.single;
           if (heading.top >= row.top) continue;
           final String? field;
-          if (meter == 'injection' || meter == 'buyback') {
+          if (meter == 'injection' && isRate) {
+            field = 'Injection flow rate';
+          } else if (meter == 'injection' || meter == 'buyback') {
             field =
                 '${meter == 'injection' ? 'Injection' : 'Buyback'} ${today ? 'today' : yesterday ? 'yesterday' : 'cumulative'}';
           } else {
@@ -315,8 +340,8 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos,
           !nonPressure.hasMatch(text)) {
         field = pressureMatches.single.key;
       } else if (pressureMatches.isEmpty &&
-          !rate.hasMatch(text) &&
-          RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(text)) {
+          (rate.hasMatch(text) ||
+              RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(text))) {
         final localMeters = meterNames.entries
             .where((entry) => entry.value.hasMatch(text))
             .map((entry) => entry.key)
@@ -326,7 +351,15 @@ FlywheelOcrResult parseFlywheelOcr(List<List<FlywheelOcrLine>> photos,
         final yesterday = yesterdayLabel.hasMatch(text);
         if (meters.length == 1 && !(today && yesterday)) {
           final meter = meters.single;
-          if (meter == 'injection' || meter == 'buyback') {
+          final isRate = rate.hasMatch(text);
+          if (isRate) {
+            if (meter == 'injection' &&
+                !today &&
+                !yesterday &&
+                !RegExp(r'\bTOTAL\b', caseSensitive: false).hasMatch(text)) {
+              field = 'Injection flow rate';
+            }
+          } else if (meter == 'injection' || meter == 'buyback') {
             final prefix = meter == 'injection' ? 'Injection' : 'Buyback';
             field =
                 '$prefix ${today ? 'today' : yesterday ? 'yesterday' : 'cumulative'}';

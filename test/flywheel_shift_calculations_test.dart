@@ -51,10 +51,61 @@ void main() {
         15);
   });
 
+  test('injection daily volumes respect the configured reset and confirmation',
+      () {
+    FlywheelRate injection(DateTime previous, DateTime current,
+            {double? before = 30,
+            double? after = 35,
+            double? yesterday,
+            int? reset = 360,
+            bool confirmed = false}) =>
+        calculateFlywheelInjectionRate(
+            previousToday: before,
+            currentToday: after,
+            currentYesterday: yesterday,
+            previousTime: previous,
+            currentTime: current,
+            resetMinute: reset,
+            resetConfirmed: confirmed);
+    final previous = DateTime.utc(2026, 12, 14, 23, 30);
+    final current = DateTime.utc(2026, 12, 15, 0, 30);
+    expect(injection(previous, current).value, 120);
+    expect(injection(previous, current, reset: null).value, isNull);
+    expect(injection(previous, current, before: null).warning,
+        contains('Missing'));
+    expect(injection(previous, current, before: 0, after: 0).value, 0);
+    expect(injection(previous, current, before: 35, after: 30).value, isNull);
+    final beforeReset = DateTime.utc(2026, 12, 15, 5, 30);
+    final afterReset = DateTime.utc(2026, 12, 15, 6, 30);
+    expect(
+        injection(beforeReset, afterReset, before: 95, after: 3).value, isNull);
+    expect(
+        injection(beforeReset, afterReset, before: 95, after: 3, yesterday: 100)
+            .warning,
+        contains('Confirm'));
+    expect(
+        injection(beforeReset, afterReset,
+                before: 95, after: 3, yesterday: 100, confirmed: true)
+            .value,
+        192);
+    expect(
+        injection(beforeReset, afterReset,
+                before: 95, after: 3, yesterday: 94, confirmed: true)
+            .value,
+        isNull);
+    expect(
+        injection(beforeReset, beforeReset.add(const Duration(days: 3)),
+                before: 95, after: 3, yesterday: 100, confirmed: true)
+            .value,
+        isNull);
+    expect(injection(current, previous).warning, contains('times'));
+  });
+
   test('reference photo readings produce the supplied one-hour rates', () {
     final schedule =
         FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4, 30), 5, 0);
     final first = FlywheelWellDraft(
+      injectionResetMinute: 360,
       previous: {
         'Oil meter': '153',
         'Water meter': '19763',
@@ -69,6 +120,7 @@ void main() {
       },
     );
     final second = FlywheelWellDraft(
+      injectionResetMinute: 360,
       injectionSource: 'Today Total',
       previous: {
         'Oil meter': '38',
@@ -93,8 +145,8 @@ void main() {
       3,
       196,
       1344,
-      1272,
-      1272
+      null,
+      null
     ]);
     expect([
       second.rate('Oil meter', schedule).value,
@@ -116,21 +168,25 @@ void main() {
         FlywheelSchedule.upcoming(DateTime(2026, 12, 14, 4, 30), 5, 0);
     final wells = [
       FlywheelWellDraft(
+        injectionResetMinute: 360,
         previous: {
           'Oil meter': '330',
           'Water meter': '27793',
           'Sales gas meter': '7230',
-          'Injection cumulative': '7158'
+          'Injection cumulative': '7158',
+          'Injection today': '360'
         },
         current: {
           'Oil meter': '335',
           'Water meter': '27968',
           'Sales gas meter': '7294',
-          'Injection cumulative': '7217'
+          'Injection cumulative': '7217',
+          'Injection today': '419'
         },
       ),
       FlywheelWellDraft(
         injectionSource: 'Today Total',
+        injectionResetMinute: 360,
         previous: {
           'Oil meter': '200',
           'Water meter': '24538',

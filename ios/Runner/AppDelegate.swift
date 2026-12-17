@@ -42,7 +42,7 @@ enum FlywheelImagePreparer {
         }
         let payload: [String: Any] = [
           "photos": ["data:image/jpeg;base64," + jpeg.base64EncodedString()],
-          "includeTemperatures": true, "includeEvidence": true
+          "includeTemperatures": true, "includeEvidence": true, "includeInjectionFlow": true
         ]
         guard let candidate = try? JSONSerialization.data(withJSONObject: payload) else {
           throw FlywheelImageError.image_encode
@@ -69,6 +69,7 @@ private actor FlywheelAttestedClient {
   private var diagnostics = ["cloudflare": "unknown", "attest": "unknown", "ai": "not attempted"]
   private var supportsTemperatures = false
   private var supportsEvidence = false
+  private var supportsInjectionFlow = false
 
   private func failure(_ code: String) -> FlywheelClientError {
     FlywheelClientError(code: code, diagnostics: diagnostics)
@@ -111,6 +112,9 @@ private actor FlywheelAttestedClient {
       }
       if http.value(forHTTPHeaderField: "X-Flywheel-Evidence") == "yes" {
         supportsEvidence = true
+      }
+      if http.value(forHTTPHeaderField: "X-Flywheel-Injection-Flow") == "yes" {
+        supportsInjectionFlow = true
       }
       for (header, key) in [("X-Flywheel-Attest", "attest"), ("X-Flywheel-AI", "ai")] {
         if let value = http.value(forHTTPHeaderField: header),
@@ -161,6 +165,7 @@ private actor FlywheelAttestedClient {
                    "stage": "image preparation"]
     supportsTemperatures = false
     supportsEvidence = false
+    supportsInjectionFlow = false
     do {
       return try await performExtraction(photos)
     } catch let error as FlywheelClientError {
@@ -186,7 +191,7 @@ private actor FlywheelAttestedClient {
     }
     let key = try await registeredKey()
     let nonce = try await challenge(key, purpose: "extract")
-    guard supportsEvidence && supportsTemperatures else { throw failure("upgrade_required") }
+    guard supportsEvidence && supportsTemperatures && supportsInjectionFlow else { throw failure("upgrade_required") }
     var signed = Data("wellwerks-flywheel-extract-v1\n\(nonce)\n".utf8)
     signed.append(body)
     diagnostics["stage"] = "assertion generation"

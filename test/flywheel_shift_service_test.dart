@@ -42,12 +42,13 @@ void main() {
   test(
       'fluid and gas rates use actual elapsed time and selected buyback source',
       () {
-    final well = FlywheelWellDraft();
+    final well = FlywheelWellDraft(injectionResetMinute: 360);
     well.previous.addAll({
       'Oil meter': '100',
       'Water meter': '10',
       'Sales gas meter': '-100',
       'Injection cumulative': '500',
+      'Injection today': '10',
       'Buyback cumulative': '30'
     });
     well.current.addAll({
@@ -55,6 +56,7 @@ void main() {
       'Water meter': '223',
       'Sales gas meter': '-50',
       'Injection cumulative': '510',
+      'Injection today': '20',
       'Buyback cumulative': '35'
     });
     expect(well.rate('Oil meter', schedule).value, 2);
@@ -196,11 +198,14 @@ void main() {
       () async {
     SharedPreferences.setMockInitialValues({});
     final draft = FlywheelShiftDraft();
-    final first = draft.forWell('one');
-    final second = draft.forWell('two')..injectionSource = 'Today Total';
+    final first = draft.forWell('one')..injectionResetMinute = 360;
+    final second = draft.forWell('two')
+      ..injectionSource = 'Today Total'
+      ..injectionResetMinute = 360;
     first.applyPhotoOcr(
         const FlywheelOcrResult({
           'Sales gas meter': '7230',
+          'Injection today': '360',
           'Injection cumulative': '7158',
         }, {}),
         isCurrent: false,
@@ -208,6 +213,7 @@ void main() {
     first.applyPhotoOcr(
         const FlywheelOcrResult({
           'Sales gas meter': '7294',
+          'Injection today': '419',
           'Injection cumulative': '7217',
         }, {}),
         isCurrent: true,
@@ -245,8 +251,86 @@ void main() {
     expect(restored.current['Injection cumulative'], '66');
     expect(restored.injectionRate(schedule).value, 1440);
     restored.injectionSource = 'Cumulative Total';
-    expect(restored.injectionRate(schedule).value, 0);
+    expect(restored.injectionRate(schedule).value, 1440);
     restored.injectionSource = 'Today Total';
     expect(restored.injectionRate(schedule).value, 1440);
+  });
+
+  test('injection settings, report correction and calculation are independent',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final draft = FlywheelShiftDraft();
+    final first = draft.forWell('one')
+      ..injectionResetMinute = 360
+      ..previous['Injection today'] = '360'
+      ..current
+          .addAll({'Injection today': '419', 'Injection cumulative': '7217'});
+    final second = draft.forWell('two')
+      ..injectionResetMinute = 360
+      ..injectionSource = 'Today Total'
+      ..previous['Injection today'] = '317'
+      ..current
+          .addAll({'Injection today': '377', 'Injection cumulative': '66'});
+    expect(first.injectionRate(schedule).value, 1416);
+    expect(second.injectionRate(schedule).value, 1440);
+    expect(first.reportedInjectionMeter, '7217');
+    expect(second.reportedInjectionMeter, '377');
+    second.injectionReportedOverride = '0';
+    second.applyPhotoOcr(
+        const FlywheelOcrResult(
+            {'Injection cumulative': '67', 'Injection today': '378'}, {}),
+        isCurrent: true,
+        photo: 'new-photo');
+    expect(second.injectionRate(schedule).value, 1440);
+    expect(second.reportedInjectionMeter, '0');
+    final report = buildFlywheelShiftText(job, draft, schedule);
+    expect(report, contains('Gas Injection (MCF/hr) - 1416'));
+    expect(report, contains('Gas Buyback (MCF/hr) - 1440'));
+    expect(report, contains('INJ Total - 7217'));
+    expect(report, contains('INJ Today - 0'));
+    final storage = FlywheelShiftStorage();
+    await storage.save(job.id, draft);
+    final restored = await storage.load(job.id);
+    final other = restored.forWell('two');
+    expect(restored.forWell('one').injectionSource, 'Cumulative Total');
+    expect(other.injectionSource, 'Today Total');
+    expect(other.injectionResetMinute, 360);
+    expect(other.reportedInjectionMeter, '0');
+    other.injectionReportedOverride = null;
+    expect(other.reportedInjectionMeter, '377');
+    other.injectionSource = 'Cumulative Total';
+    expect(other.reportedInjectionMeter, '66');
+    expect(other.injectionRate(schedule).value, 1440);
+    other.current.remove('Injection cumulative');
+    expect(other.reportedInjectionMeter, isNull);
+    expect(other.injectionRate(schedule).value, 1440);
+
+    final migrated = FlywheelWellDraft.fromJson({
+      'injectionSource': 'Today Total',
+      'current': {'Injection today': '42'}
+    });
+    expect(migrated.injectionSource, 'Today Total');
+    expect(migrated.injectionResetMinute, isNull);
+    expect(migrated.reportedInjectionMeter, '42');
+    expect(migrated.injectionRate(schedule).value, isNull);
+  });
+
+  test(
+      'injection reset confirmation is bound to the reviewed readings and times',
+      () {
+    final resetSchedule = FlywheelSchedule(DateTime.utc(2026, 12, 15, 7),
+        DateTime.utc(2026, 12, 15, 5, 30), DateTime.utc(2026, 12, 15, 6, 30));
+    final well = FlywheelWellDraft(injectionResetMinute: 360)
+      ..previous['Injection today'] = '95'
+      ..current.addAll({'Injection today': '3', 'Injection yesterday': '100'});
+    expect(well.injectionRate(resetSchedule).value, isNull);
+    well.injectionResetConfirmation =
+        well.injectionResetSignature(resetSchedule);
+    expect(well.injectionRate(resetSchedule).value, 192);
+    final restored = FlywheelWellDraft.fromJson(well.toJson());
+    expect(restored.injectionRate(resetSchedule).value, 192);
+    restored.current['Injection yesterday'] = '101';
+    expect(restored.injectionRate(resetSchedule).value, isNull);
+    expect(restored.injectionResetIsConfirmed(resetSchedule), isFalse);
   });
 }

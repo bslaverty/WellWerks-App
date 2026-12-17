@@ -37,6 +37,7 @@ const flywheelReadingFields = <String>[
   'Injection cumulative',
   'Injection today',
   'Injection yesterday',
+  'Injection flow rate',
   'Buyback cumulative',
   'Buyback today',
   'Buyback yesterday',
@@ -52,6 +53,9 @@ class FlywheelWellDraft {
   FlywheelWellDraft({
     this.included = true,
     this.injectionSource = 'Cumulative Total',
+    this.injectionResetMinute,
+    this.injectionReportedOverride,
+    this.injectionResetConfirmation,
     this.buybackSource = 'Same as Injection Gas',
     this.buybackAccumSource = 'Cumulative Total',
     this.sandUnit = 'Cups',
@@ -97,6 +101,9 @@ class FlywheelWellDraft {
 
   bool included;
   String injectionSource;
+  int? injectionResetMinute;
+  String? injectionReportedOverride;
+  String? injectionResetConfirmation;
   String buybackSource;
   String buybackAccumSource;
   String sandUnit;
@@ -131,6 +138,10 @@ class FlywheelWellDraft {
     final values = isCurrent ? current : previous;
     final extracted = isCurrent ? currentExtracted : previousExtracted;
     final warnings = isCurrent ? currentWarnings : previousWarnings;
+    final retainedManual = isCurrent
+        ? Map<String, String>.fromEntries(manual.entries
+            .where((entry) => manualExtracted.contains(entry.key)))
+        : <String, String>{};
     (isCurrent ? currentPhotoSources : previousPhotoSources).clear();
     if (isCurrent) manualPhotoSources.clear();
     for (final field in extracted) {
@@ -167,6 +178,12 @@ class FlywheelWellDraft {
         extracted.add(entry.key);
       }
     }
+    for (final entry in retainedManual.entries) {
+      if (!result.readings.containsKey(entry.key)) {
+        manual[entry.key] = entry.value;
+        manualExtracted.add(entry.key);
+      }
+    }
   }
 
   void applyPhotoOcr(FlywheelOcrResult result,
@@ -178,7 +195,19 @@ class FlywheelWellDraft {
     final conflicts = Map<String, String>.fromEntries(warnings.entries.where(
         (entry) =>
             entry.value == 'Conflicting photo readings: review manually'));
+    final retainedManual = isCurrent
+        ? Map<String, String>.fromEntries(manual.entries.where((entry) =>
+            manualExtracted.contains(entry.key) &&
+            manualPhotoSources[entry.key] == photo))
+        : <String, String>{};
     clearPhotoResults(photo, isCurrent: isCurrent);
+    for (final entry in retainedManual.entries) {
+      if (!result.readings.containsKey(entry.key)) {
+        manual[entry.key] = entry.value;
+        manualExtracted.add(entry.key);
+        manualPhotoSources[entry.key] = photo;
+      }
+    }
     for (final entry in result.warnings.entries) {
       if (isCurrent || !flywheelTemperatureFields.contains(entry.key)) {
         warnings[entry.key] = entry.value;
@@ -238,6 +267,13 @@ class FlywheelWellDraft {
     return FlywheelWellDraft(
       included: json['included'] != false,
       injectionSource: json['injectionSource'] as String? ?? 'Cumulative Total',
+      injectionResetMinute: json['injectionResetMinute'] is int &&
+              (json['injectionResetMinute'] as int) >= 0 &&
+              (json['injectionResetMinute'] as int) < 1440
+          ? json['injectionResetMinute'] as int
+          : null,
+      injectionReportedOverride: json['injectionReportedOverride'] as String?,
+      injectionResetConfirmation: json['injectionResetConfirmation'] as String?,
       buybackSource:
           json['buybackSource'] as String? ?? 'Same as Injection Gas',
       buybackAccumSource:
@@ -269,6 +305,9 @@ class FlywheelWellDraft {
   Map<String, dynamic> toJson() => {
         'included': included,
         'injectionSource': injectionSource,
+        'injectionResetMinute': injectionResetMinute,
+        'injectionReportedOverride': injectionReportedOverride,
+        'injectionResetConfirmation': injectionResetConfirmation,
         'buybackSource': buybackSource,
         'buybackAccumSource': buybackAccumSource,
         'sandUnit': sandUnit,
@@ -309,14 +348,32 @@ class FlywheelWellDraft {
   String get injectionField => injectionSource == 'Today Total'
       ? 'Injection today'
       : 'Injection cumulative';
+  String? get reportedInjectionMeter =>
+      injectionReportedOverride ?? current[injectionField];
+  String injectionResetSignature(FlywheelSchedule schedule) => jsonEncode([
+        (previousTime ?? schedule.previous).toIso8601String(),
+        (currentTime ?? schedule.current).toIso8601String(),
+        injectionResetMinute,
+        previous['Injection today'],
+        current['Injection today'],
+        current['Injection yesterday'],
+      ]);
+  bool injectionResetIsConfirmed(FlywheelSchedule schedule) =>
+      injectionResetConfirmation != null &&
+      injectionResetConfirmation == injectionResetSignature(schedule);
+  FlywheelRate injectionRate(FlywheelSchedule schedule) =>
+      calculateFlywheelInjectionRate(
+        previousToday: double.tryParse(previous['Injection today'] ?? ''),
+        currentToday: double.tryParse(current['Injection today'] ?? ''),
+        currentYesterday: double.tryParse(current['Injection yesterday'] ?? ''),
+        previousTime: previousTime ?? schedule.previous,
+        currentTime: currentTime ?? schedule.current,
+        resetMinute: injectionResetMinute,
+        resetConfirmed: injectionResetIsConfirmed(schedule),
+      );
   String get buybackField => buybackAccumSource == 'Today Total'
       ? 'Buyback today'
       : 'Buyback cumulative';
-  FlywheelRate injectionRate(FlywheelSchedule schedule) =>
-      rate(injectionField, schedule,
-          gas: true,
-          today: injectionSource == 'Today Total',
-          yesterday: 'Injection yesterday');
   FlywheelRate buybackRate(FlywheelSchedule schedule) {
     if (buybackSource == 'No Buyback') return const FlywheelRate(null, null);
     if (buybackSource == 'Same as Injection Gas') {
@@ -584,7 +641,7 @@ String buildFlywheelShiftText(
       line('Oil Meter', data.current['Oil meter']),
       line('Sales Gas Meter', data.current['Sales gas meter']),
       line(data.injectionSource == 'Today Total' ? 'INJ Today' : 'INJ Total',
-          data.current[data.injectionField]),
+          data.reportedInjectionMeter),
       if (data.buybackSource == 'Separate Buyback Meter')
         line(
             'Buyback ${data.buybackAccumSource == 'Today Total' ? 'Today' : 'Total'}',

@@ -114,13 +114,22 @@ void main() {
   testWidgets('new reports retain saved manual inputs and operator defaults',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
+    final directory = Directory.systemTemp.createTempSync('flywheel-report-');
+    addTearDown(() async {
+      try {
+        await directory.delete(recursive: true);
+      } on FileSystemException {
+        if (!Platform.isWindows) rethrow;
+      }
+    });
     final profile = await OperatorProfileService.instance.load();
     addTearDown(() => OperatorProfileService.instance.save(profile));
     await OperatorProfileService.instance
         .updateProfile(name: 'Test Operator', initials: 'TO');
-    final job = JobSetup(
-        id: 'manual-job',
-        wellEntries: const [JobSetupWell(id: 'a', name: 'Alpha')]);
+    final job = JobSetup(id: 'manual-job', wellEntries: const [
+      JobSetupWell(id: 'a', name: 'Alpha'),
+      JobSetupWell(id: 'b', name: 'Beta')
+    ]);
     await JobStorageService().saveActiveJob(job);
     final storage = FlywheelShiftStorage();
     final original = FlywheelShiftDraft();
@@ -131,13 +140,23 @@ void main() {
       'Comments': 'Keep this text',
     };
     original.forWell('a').manual.addAll(savedValues);
-    original.forWell('a').manual.remove('Final Report');
-    original.forWell('a').previous['Sales gas meter'] = '123';
+    original.forWell('a')
+      ..injectionResetMinute = 360
+      ..injectionReportedOverride = '999'
+      ..injectionSource = 'Today Total'
+      ..manual['Final Report'] = 'Yes'
+      ..previous['Sales gas meter'] = '123'
+      ..current['Injection today'] = '44'
+      ..previousPhotos.add('flywheel_photos/123.jpg')
+      ..currentPhotos.add('flywheel_photos/456.jpg');
+    original.forWell('b').manual['Choke'] = '32';
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('flywheel_shift_v1_manual-job', jsonEncode(original));
 
-    await tester
-        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await prefs.setString('flywheel_photo_processing_method', 'ocr');
+    await tester.pumpWidget(MaterialApp(
+        home: FlywheelShiftChangeScreen(
+            documentsDirectory: () async => directory)));
     await tester.pumpAndSettle();
     final start = find.text('Start new report');
     await tester.ensureVisible(start);
@@ -151,11 +170,21 @@ void main() {
     expect(loaded.forWell('a').manual['Final Report'], 'No');
     expect(loaded.forWell('a').manual['H2S (ppm)'], '0');
     expect(loaded.forWell('a').previous, isEmpty);
+    expect(loaded.forWell('a').current, isEmpty);
+    expect(loaded.forWell('a').previousPhotos, isEmpty);
+    expect(loaded.forWell('a').currentPhotos, isEmpty);
+    expect(loaded.forWell('a').injectionReportedOverride, isNull);
+    expect(loaded.forWell('a').injectionResetMinute, 360);
+    expect(loaded.forWell('a').injectionSource, 'Today Total');
+    expect(loaded.forWell('b').manual['Choke'], '32');
+    expect(prefs.getString('flywheel_photo_processing_method'), 'ocr');
     await tester.pumpWidget(const SizedBox());
-    await tester
-        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpWidget(MaterialApp(
+        home: FlywheelShiftChangeScreen(
+            documentsDirectory: () async => directory)));
     await tester.pumpAndSettle();
     final reopened = await storage.load('manual-job');
+    expect(reopened.forWell('a').injectionSource, 'Today Total');
     expect(reopened.forWell('a').manual['Entry User'], 'Test Operator');
     expect(reopened.forWell('a').manual['Final Report'], 'No');
     final report = buildFlywheelShiftText(job, reopened,
@@ -169,6 +198,105 @@ void main() {
       expect(reopened.forWell('a').manual[field], expected);
       expect(report, contains('$field - $expected'));
     }
+    reopened.forWell('a').applyPhotoOcr(
+        const FlywheelOcrResult(
+            {'Injection today': '45', 'Injection cumulative': '206'}, {}),
+        isCurrent: true,
+        photo: 'new-current-photo');
+    expect(reopened.forWell('a').reportedInjectionMeter, '45');
+  });
+
+  testWidgets('reported injection correction restores the selected reading',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await JobStorageService().saveActiveJob(JobSetup(
+        id: 'injection-job',
+        wellEntries: const [JobSetupWell(id: 'a', name: 'Alpha')]));
+    final draft = FlywheelShiftDraft();
+    draft.forWell('a')
+      ..injectionSource = 'Today Total'
+      ..injectionResetMinute = 360
+      ..current
+          .addAll({'Injection today': '44', 'Injection cumulative': '206'});
+    final storage = FlywheelShiftStorage();
+    await storage.save('injection-job', draft);
+    await tester
+        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpAndSettle();
+    final review = find.text('Review readings');
+    await tester.scrollUntilVisible(review, 250);
+    await tester.ensureVisible(review);
+    await tester.pumpAndSettle();
+    await tester.tap(review);
+    await tester.pumpAndSettle();
+    var input =
+        find.byKey(const ValueKey('a-injection-report-Today Total-0-44'));
+    await tester.ensureVisible(input);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextFormField>(input).initialValue, '44');
+    final currentReadings = find.text('Current readings');
+    await tester.ensureVisible(currentReadings);
+    await tester.tap(currentReadings);
+    await tester.pumpAndSettle();
+    final source = find.widgetWithText(TextFormField, 'Injection today');
+    await tester.ensureVisible(source);
+    await tester.enterText(source, '45');
+    await tester.pumpAndSettle();
+    input = find.byKey(const ValueKey('a-injection-report-Today Total-0-45'));
+    expect(tester.widget<TextFormField>(input).initialValue, '45');
+    await tester.ensureVisible(input);
+    await tester.enterText(input, '0');
+    await tester.pumpAndSettle();
+    expect(
+        (await storage.load('injection-job'))
+            .forWell('a')
+            .reportedInjectionMeter,
+        '0');
+    final restore = find.text('Restore selected extracted INJ Meter');
+    await tester.ensureVisible(restore);
+    await tester.tap(restore);
+    await tester.pumpAndSettle();
+    expect(
+        (await storage.load('injection-job'))
+            .forWell('a')
+            .reportedInjectionMeter,
+        '45');
+  });
+
+  testWidgets('injection reset must be confirmed before its rate is calculated',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await JobStorageService().saveActiveJob(JobSetup(
+        id: 'reset-job',
+        wellEntries: const [JobSetupWell(id: 'a', name: 'Alpha')]));
+    final draft = FlywheelShiftDraft();
+    draft.forWell('a')
+      ..injectionResetMinute = 360
+      ..previousTime = DateTime(2026, 12, 15, 5, 30)
+      ..currentTime = DateTime(2026, 12, 15, 6, 30)
+      ..previous['Injection today'] = '95'
+      ..current.addAll({'Injection today': '3', 'Injection yesterday': '100'});
+    final storage = FlywheelShiftStorage();
+    await storage.save('reset-job', draft);
+    await tester
+        .pumpWidget(const MaterialApp(home: FlywheelShiftChangeScreen()));
+    await tester.pumpAndSettle();
+    final review = find.text('Review readings');
+    await tester.scrollUntilVisible(review, 250);
+    await tester.ensureVisible(review);
+    await tester.pumpAndSettle();
+    await tester.tap(review);
+    await tester.pumpAndSettle();
+    final confirm = find.text('Confirm injection meter reset occurred');
+    await tester.ensureVisible(confirm);
+    await tester.pumpAndSettle();
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    final restored = (await storage.load('reset-job')).forWell('a');
+    final schedule =
+        FlywheelSchedule.upcoming(DateTime(2026, 12, 15, 4), 7, 30);
+    expect(restored.injectionResetIsConfirmed(schedule), isTrue);
+    expect(restored.injectionRate(schedule).value, 192);
   });
 
   testWidgets('legacy active job remains compatible and well IDs persist',
@@ -617,6 +745,21 @@ void main() {
     expect(restored.manual['Wellhead Temp (°F)'], '80');
     expect(restored.manual['Gas Meter Run Temp (°F)'], '-6.1');
     expect(restored.manual['Choke'], '32');
+  });
+
+  test('missing reprocessed temperatures do not erase saved manual fields', () {
+    final well = FlywheelWellDraft(manual: {'Choke': '32'});
+    well.applyPhotoOcr(
+        const FlywheelOcrResult({'Wellhead Temp (°F)': '80'}, {}),
+        isCurrent: true,
+        photo: 'current');
+    well.applyPhotoOcr(const FlywheelOcrResult({}, {}),
+        isCurrent: true, photo: 'current');
+    expect(well.manual['Wellhead Temp (°F)'], '80');
+    expect(well.manual['Choke'], '32');
+    well.applyOcr(const FlywheelOcrResult({}, {}), isCurrent: true);
+    expect(well.manual['Wellhead Temp (°F)'], '80');
+    expect(well.manual['Choke'], '32');
   });
 
   test(
